@@ -34,6 +34,7 @@ import { useStore, LAYER_COLOURS } from '../store'
 import type { StructureLayer } from '../store'
 import { PLOT_CONFIG, getPlotBg, getAxis } from './plots/shared'
 import { groupSnapshots, shortTime } from '../lib/snapshotGroups'
+import { OpenSnapshotButton } from './OpenSnapshotButton'
 import SequenceViewer from './SequenceViewer'
 import StructureViewer, {
   PickedResidue, ResidueValue, DisplayFilters,
@@ -563,6 +564,23 @@ export default function StructureTab({ sessionId, active = true }: Props) {
               />
               include solvent
             </label>
+          )}
+
+          {/*
+            Only with a snapshot on screen. The reference structure is a file
+            the user already has and can open themselves; what is worth
+            handing over is the frame, which exists nowhere until it is dumped.
+          */}
+          {structureFrame && (
+            <OpenSnapshotButton
+              sessionId={sessionId}
+              frame={structureFrame}
+              view={{ rep, colorScheme, filters, selectionColor }}
+              selection={selected}
+              layers={structureLayers}
+              layerResidues={layerResidues}
+              smallButton={smallButton}
+            />
           )}
 
           {/* Grouped: condition, then replica, then time.

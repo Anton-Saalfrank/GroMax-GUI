@@ -9,7 +9,6 @@ import { plotTheme } from '../../plotTheme'
 export const PLOT_CONFIG = {
   responsive: true,
   displaylogo: false,
-  toImageButtonOptions: { format: 'png' as const, scale: 3 },
 }
 
 export const getPlotBg = () => {

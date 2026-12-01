@@ -9,6 +9,8 @@ import type {
 import type { FilterDef, SeriesStyle } from '../lib/plotSeries'
 import type { AxisLock } from '../lib/axisLock'
 import { DEFAULT_AXIS_LOCK, normaliseAxisLock } from '../lib/axisLock'
+import { DEFAULT_FIGURE_EXPORT, normaliseFigureExport } from '../lib/figureExport'
+import type { FigureExport } from '../lib/figureExport'
 import { api, RequestSlot, isSuperseded } from '../api/client'
 
 type View = 'home' | 'project'
@@ -252,6 +254,15 @@ interface AppStore {
    * every series" either skip them or wipe them, and both are wrong.
    */
   repeatColours: Record<string, string>
+
+  /**
+   * How a plot is exported — size in cm, axes or whole figure, text size,
+   * format — for every plot OUTSIDE Plot Studio, which keeps its own in the
+   * figure style so that presets carry it. Remembered with the project: the
+   * same journal's column width applies to every figure in it.
+   */
+  figureExport: FigureExport
+  setFigureExport: (s: FigureExport) => void
   /** '' clears the override and returns the replica to its colour-by mode. */
   setRepeatColour: (key: string, colour: string) => void
   clearRepeatColours: () => void
@@ -335,6 +346,7 @@ function freshStructureState() {
     plotSeriesStyles: {} as Record<string, SeriesStyle>,
     favouriteMetrics: [] as string[],
     repeatColours: {} as Record<string, string>,
+    figureExport: DEFAULT_FIGURE_EXPORT as FigureExport,
     repeatAxisLocks: {} as Record<string, AxisLock>,
     repeatXLock: DEFAULT_AXIS_LOCK as AxisLock,
   }
@@ -409,6 +421,7 @@ function restoreStructureState(session: SessionState) {
       Object.entries((w.repeatColours && typeof w.repeatColours === 'object'
                       && !Array.isArray(w.repeatColours)) ? w.repeatColours : {})
             .filter(([, v]) => typeof v === 'string' && v !== '')) as Record<string, string>,
+    figureExport: normaliseFigureExport(w.figureExport),
     repeatAxisLocks: Object.fromEntries(
       Object.entries((w.repeatAxisLocks && typeof w.repeatAxisLocks === 'object'
                       && !Array.isArray(w.repeatAxisLocks)) ? w.repeatAxisLocks : {})
@@ -511,6 +524,11 @@ export const useStore = create<AppStore>((set, get) => ({
   }); get().saveWorkspace() },
   clearRepeatColours: () => { set({ repeatColours: {} }); get().saveWorkspace() },
 
+  figureExport: DEFAULT_FIGURE_EXPORT,
+  setFigureExport: (fe) => {
+    set({ figureExport: normaliseFigureExport(fe) }); get().saveWorkspace()
+  },
+
   repeatAxisLocks: {},
   /*
    * Merged into whatever is there, so switching to 'auto' and back does not
@@ -569,6 +587,7 @@ export const useStore = create<AppStore>((set, get) => ({
         plotSeriesStyles: st.plotSeriesStyles,
         favouriteMetrics: st.favouriteMetrics,
         repeatColours: st.repeatColours,
+        figureExport: st.figureExport,
         repeatAxisLocks: st.repeatAxisLocks,
         repeatXLock: st.repeatXLock,
       }).catch(() => { /* a lost layout is not worth interrupting anyone for */ })
@@ -590,6 +609,7 @@ export const useStore = create<AppStore>((set, get) => ({
       plotSeriesStyles: st.plotSeriesStyles,
       favouriteMetrics: st.favouriteMetrics,
       repeatColours: st.repeatColours,
+      figureExport: st.figureExport,
       repeatAxisLocks: st.repeatAxisLocks,
       repeatXLock: st.repeatXLock,
     }).then(() => {}).catch(() => {})

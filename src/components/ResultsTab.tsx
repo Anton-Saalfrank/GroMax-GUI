@@ -4,6 +4,7 @@ import { useStore } from '../store'
 import { api } from '../api/client'
 import { LinePlot, HeatmapPlot } from './plots/LinePlot'
 import { HeatmapScaleControls } from './plots/HeatmapScaleControls'
+import type { SsDetail } from '../lib/ssClasses'
 import { XCorrPlot } from './plots/XCorrPlot'
 import { NewlyExposedPanel } from './plots/NewlyExposedPanel'
 import { HelixMotionPlot } from './plots/HelixMotionPlot'
@@ -160,7 +161,19 @@ function AnalysisBlock({ results, showSd, showReplicas, keyByCondition, sessionI
    * for a square correlation matrix. A failure is non-fatal — the maps fall
    * back to absolute values and per-map scaling.
    */
-  const isRolling = kind === 'heatmap' && Boolean((results[0] as any)?.time_x)
+  /*
+   * A DSSP map: each cell is a structure TYPE, not an amount. The block's
+   * colour-range controls, the pooled distribution and the row baselines all
+   * do arithmetic on the values, so none of them is offered for it — a shared
+   * colour range would clip "loop" into "bend", and a distribution of type
+   * codes is not a distribution of anything.
+   */
+  const categorical = kind === 'heatmap' && Boolean((results[0] as any)?.categorical)
+  /* All DSSP types, or helix / strand / other — one choice for the whole
+     block, so two conditions are never drawn at different detail. */
+  const [ssDetail, setSsDetail] = useState<SsDetail>('full')
+  const isRolling = kind === 'heatmap' && !categorical
+    && Boolean((results[0] as any)?.time_x)
   const baselineKeys = useMemo(
     () => results.map(r => keyByCondition?.[r.condition_id || ''])
                  .filter((k): k is string => !!k),
@@ -226,7 +239,27 @@ function AnalysisBlock({ results, showSd, showReplicas, keyByCondition, sessionI
         <NewlyExposedPanel key={r.condition_id || i} r={r} />
       ))}
       {kind === 'scatter2d' && <Scatter2DPlot results={results} />}
-      {(kind === 'heatmap' || kind === 'xcorr') && (
+      {categorical && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                      fontSize: 11, marginBottom: 8, color: 'var(--text-secondary)' }}>
+          <span>Show</span>
+          <select value={ssDetail} onChange={e => setSsDetail(e.target.value as SsDetail)}
+                  style={{ fontSize: 11, padding: '3px 6px',
+                           border: '1px solid var(--border)', borderRadius: 4,
+                           background: 'var(--bg)', color: 'var(--text)' }}
+                  title={'Helix groups α, 3₁₀ and π; strand groups β-strand and '
+                       + 'isolated bridge; everything else is "other". The stored '
+                       + 'result keeps every type — this only changes the drawing.'}>
+            <option value="full">every DSSP type</option>
+            <option value="simple">helix · strand · other</option>
+          </select>
+          <span style={{ color: 'var(--text-muted)' }}>
+            Helices are reds, strands golds, the rest pale; the bar beside each
+            map names every colour, and hovering a cell names its type.
+          </span>
+        </div>
+      )}
+      {(kind === 'heatmap' || kind === 'xcorr') && !categorical && (
         <HeatmapScaleControls
           settings={scale} onChange={setScale}
           stats={pooled.stats} diverging={diverging}
@@ -235,7 +268,7 @@ function AnalysisBlock({ results, showSd, showReplicas, keyByCondition, sessionI
           approximate={pooled.approximate}
         />
       )}
-      {kind === 'heatmap' && (
+      {kind === 'heatmap' && !categorical && (
         <label style={{ display:'flex', alignItems:'center', gap:6, fontSize:11,
                         marginBottom:8, color:'var(--text-secondary)' }}>
           <input type="checkbox" checked={showDistribution}
@@ -244,7 +277,7 @@ function AnalysisBlock({ results, showSd, showReplicas, keyByCondition, sessionI
           average-of-averages comparison
         </label>
       )}
-      {kind === 'heatmap' && showDistribution && (
+      {kind === 'heatmap' && !categorical && showDistribution && (
         <MatrixDistributionPanel results={results} cacheKeys={keyByCondition} />
       )}
       {kind === 'heatmap' && results.map(r => (
@@ -253,6 +286,7 @@ function AnalysisBlock({ results, showSd, showReplicas, keyByCondition, sessionI
           scale={scale} pooledStats={pooled.stats}
           onStats={st => reportStats(r.condition_id || '', st)}
           baselines={baselines}
+          ssDetail={ssDetail}
           onAnalysisCreated={onAnalysisCreated} />
       ))}
       {kind === 'xcorr' && results.map(r => (

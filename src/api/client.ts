@@ -522,6 +522,69 @@ export const api = {
         include_solvent: includeSolvent,
       }),
 
+    /**
+     * Dump a snapshot and open it in the user's own molecular viewer.
+     *
+     * Takes the snapshot's IDENTITY, never a path. Opening a file asks the OS
+     * to launch a program chosen by its extension, so a path sent from here
+     * would make this call "run a program of the renderer's choosing" — which
+     * is the mistake electron/main.js removed three handlers for. The backend
+     * builds the path inside the project's own directory.
+     *
+     * `view` is what the in-app viewer is showing. It is used to write a
+     * ChimeraX .cxc and a PyMOL .pml beside the frame, so the viewer opens on
+     * the same representation, colouring, filters and picked residues instead
+     * of a grey cartoon with everything to redo by hand.
+     */
+    openFrame: (sessionId: string, frame: {
+      conditionId: string; replicaIndex: number; timeNs: number
+      includeSolvent: boolean
+    }, opts: {
+      app?: 'default' | 'chimerax' | 'pymol'
+      label?: string
+      view?: {
+        rep: string; color_scheme: string
+        filters: { solvent: boolean; ions: boolean; hetero: boolean; hydrogens: boolean }
+        selection: { chain: string; resnum: number; resname?: string; atom?: string }[]
+        selection_color: string
+        /**
+         * The named colour overlays, already RESOLVED to residues.
+         *
+         * The app stores a highlight as an NGL selection string, which may be
+         * geometric (`within 5 of (:A and 269)`) and can only be answered
+         * against loaded coordinates. The renderer has already resolved it in
+         * order to draw it, so the residues travel and the backend needs no
+         * NGL grammar.
+         */
+        highlights: {
+          name: string; color: string; rep: string; opacity: number
+          side_chains_only: boolean; color_base: boolean
+          residues: { chain: string; resnum: number; atom?: string }[]
+        }[]
+      }
+    } = {}) =>
+      post<{
+        ok: boolean
+        error?: string
+        /** Absent when nothing was opened. */
+        opened: string | null
+        app?: string
+        viewer_missing?: string
+        pdb: string
+        scripts: { chimerax: string | null; pymol: string | null }
+        viewers: Record<string, string | null>
+        actual_ns: number | null
+        requested_ns: number
+        warnings: string[]
+      }>('/api/structure/open-frame', {
+        session_id: sessionId, condition_id: frame.conditionId,
+        replica_index: frame.replicaIndex, time_ns: frame.timeNs,
+        include_solvent: frame.includeSolvent,
+        app: opts.app || 'default',
+        label: opts.label || '',
+        view: opts.view,
+      }),
+
     /** Turn clicked residues into a GROMACS selection. */
     /**
      * The cavity behind a point clicked on the surface.

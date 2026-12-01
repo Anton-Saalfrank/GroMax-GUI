@@ -1,0 +1,197 @@
+<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:#fff">
+<div id="plot" style="width:800px;height:480px"></div>
+<div id="heat" style="width:800px;height:480px"></div>
+<div id="gl" style="width:500px;height:300px"></div>
+<div id="stack" style="width:500px;height:300px"></div>
+<div id="gap" style="width:500px;height:300px"></div>
+<div id="big" style="width:800px;height:480px"></div>
+<script src="plotly.min.js"></script>
+<script src="fx.js"></script>
+<script>
+(async () => {
+  try {
+    const { renderFigure, cmToPx, DEFAULT_FIGURE_EXPORT } = window.FX
+    const x = Array.from({ length: 200 }, (_, i) => i * 5)
+    const tr = (k) => ({ x, y: x.map(t => 0.3 + 0.05 * k + 0.02 * Math.sin(t / (30 + k))),
+                         type: 'scatter', mode: 'lines', name: `a rather long legend entry ${k}` })
+    const gd = document.getElementById('plot')
+    await Plotly.newPlot(gd, [tr(0), tr(1), tr(2)], {
+      width: 800, height: 480, font: { size: 11 },
+      title: { text: 'Minimum distance, chain A' },
+      xaxis: { title: { text: 'Time (ns)' } },
+      yaxis: { title: { text: 'mindist (nm)' }, tickformat: '.5f' },  // long tick labels
+      legend: { x: 1.02, y: 1 },
+    }, { staticPlot: true })
+
+    const base = { ...DEFAULT_FIGURE_EXPORT }
+    const ra = await renderFigure(Plotly, gd, { ...base, widthCm: 8.5, heightCm: 6, fontPt: 8 }, 'svg')
+    const svg = await ra.blob.text()
+    const root = svg.match(/<svg\b[^>]*>/)[0]
+    const tickSizes = [...svg.matchAll(/class="(?:x|y)tick"[^>]*>\s*<text[^>]*style="[^"]*font-size:\s*([\d.]+)px/g)]
+      .map(m => Number(m[1]))
+    const a = { target: { w: cmToPx(8.5), h: cmToPx(6) }, axes: ra.axes, outer: ra.outer, svg,
+                svgWidth: (root.match(/width="([^"]*)"/) || [])[1],
+                viewBox: (root.match(/viewBox="([^"]*)"/) || [])[1], tickSizes }
+
+    const rb = await renderFigure(Plotly, gd, { ...base, target: 'figure', widthCm: 17.8, heightCm: 8 }, 'svg')
+    const b = { target: { w: cmToPx(17.8), h: cmToPx(8) }, outer: rb.outer }
+
+    const rc = await renderFigure(Plotly, gd, { ...base, format: 'png', dpi: 300, widthCm: 8, heightCm: 5 }, 'png')
+    const bytes = new Uint8Array(await rc.blob.arrayBuffer())
+    const dv = new DataView(bytes.buffer)
+    let ppm = null
+    for (let p = 8; p + 8 <= bytes.length;) {
+      const len = dv.getUint32(p)
+      const type = String.fromCharCode(...bytes.subarray(p + 4, p + 8))
+      if (type === 'pHYs') { ppm = dv.getUint32(p + 8); break }
+      p += 12 + len
+    }
+    let bin = ''; for (const v of bytes) bin += String.fromCharCode(v)
+    const c = { outer: rc.outer, pngW: dv.getUint32(16), pngH: dv.getUint32(20), ppm,
+                pngB64: btoa(bin) }
+
+    const hd = document.getElementById('heat')
+    const z = Array.from({ length: 40 }, (_, i) => Array.from({ length: 300 }, (_, j) => (i * j) % 9))
+    await Plotly.newPlot(hd, [{ z, type: 'heatmap', colorbar: { title: { text: 'DSSP' },
+      tickvals: [0, 4, 8], ticktext: ['α-helix (H)', 'β-bridge (B)', 'loop (~)'] } }],
+      { width: 800, height: 420, xaxis: { title: { text: 'Time (ns)' } },
+        yaxis: { title: { text: 'Residue (chain A)' } } }, { staticPlot: true })
+    const rd = await renderFigure(Plotly, hd, { ...base, widthCm: 12, heightCm: 5 }, 'svg')
+    const d = { target: { w: cmToPx(12), h: cmToPx(5) }, axes: rd.axes,
+                converged: rd.converged, svg: await rd.blob.text() }
+
+    // ── Sharpness at 1200 dpi ────────────────────────────────────────────
+    // A pixel is INKED if it is not the background, PARTIAL if it is neither
+    // the background nor a pure ink colour: those are the blurred edges.
+    const pixels = async (blob) => {
+      const bmp = await createImageBitmap(blob)
+      const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height
+      const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0)
+      return { w: bmp.width, h: bmp.height, px: ctx.getImageData(0, 0, bmp.width, bmp.height).data }
+    }
+    const at = (im, x, y) => { const i = (y * im.w + x) * 4; return [im.px[i], im.px[i + 1], im.px[i + 2]] }
+    const near = (c, ref, tol = 10) => Math.abs(c[0] - ref[0]) <= tol && Math.abs(c[1] - ref[1]) <= tol
+                                      && Math.abs(c[2] - ref[2]) <= tol
+    const b64Blob = (b64) => new Blob([Uint8Array.from(atob(b64), ch => ch.charCodeAt(0))], { type: 'image/png' })
+    const plain = { showgrid: false, zeroline: false, showline: false, ticks: '', showticklabels: false,
+                    fixedrange: true }
+    const S = { ...base, format: 'png', dpi: 1200, widthCm: 6, heightCm: 4 }
+    const DPI_SCALE = 1200 / 72
+
+    // E1. A WebGL line, 1 pt, black on white: a vertical cross-section of it.
+    const glDiv = document.getElementById('gl')
+    await Plotly.newPlot(glDiv, [{ x: [0, 1], y: [0.5, 0.5], type: 'scattergl', mode: 'lines',
+      line: { color: '#000000', width: 1 } }],
+      { width: 500, height: 300, margin: { l: 10, r: 10, t: 10, b: 10 }, showlegend: false,
+        xaxis: { ...plain, range: [0, 1] }, yaxis: { ...plain, range: [0, 1] } }, { staticPlot: true })
+    const crossLine = (im) => {
+      const x = Math.floor(im.w / 2)
+      let ink = 0, partial = 0
+      for (let y = 0; y < im.h; y++) {
+        const c = at(im, x, y)
+        if (!near(c, [255, 255, 255], 4)) { ink++; if (!near(c, [0, 0, 0], 40)) partial++ }
+      }
+      return { ink, partial }
+    }
+    const t0 = performance.now()
+    const glNew = await renderFigure(Plotly, glDiv, S, 'png')
+    const e1ms = performance.now() - t0
+    const glNewX = crossLine(await pixels(glNew.blob))
+    // The control: what the export did before — Plotly's own image of the same
+    // WebGL plot laid out at the same size, enlarged to 1200 dpi.
+    const ctlDiv = document.createElement('div'); document.body.appendChild(ctlDiv)
+    await Plotly.newPlot(ctlDiv, glDiv.data, { ...glDiv.layout, width: glNew.outer.w, height: glNew.outer.h },
+                         { staticPlot: true })
+    const ctlB64 = await Plotly.toImage(ctlDiv, { format: 'png', width: glNew.outer.w, height: glNew.outer.h,
+                                                  scale: DPI_SCALE, imageDataOnly: true })
+    const glOldX = crossLine(await pixels(b64Blob(ctlB64)))
+    Plotly.purge(ctlDiv); ctlDiv.remove()
+    const glSvg = await (await renderFigure(Plotly, glDiv, { ...S, format: 'svg' }, 'svg')).blob.text()
+    const e1 = { neu: glNewX, old: glOldX, ms: e1ms, targetInk: DPI_SCALE,
+                 svgImages: (glSvg.match(/<image\b/g) || []).length,
+                 svgLines: (glSvg.match(/class="js-line"/g) || []).length }
+
+    // E2. Stacking: a WebGL line under an SVG line LATER in the data is still
+    // drawn on top, as it is on screen.
+    const stDiv = document.getElementById('stack')
+    await Plotly.newPlot(stDiv, [
+      { x: [0, 1], y: [0.5, 0.5], type: 'scattergl', mode: 'lines', line: { color: '#000000', width: 2 } },
+      { x: [0, 1], y: [0.5, 0.5], type: 'scatter', mode: 'lines', line: { color: '#ff0000', width: 10 } },
+    ], { width: 500, height: 300, margin: { l: 10, r: 10, t: 10, b: 10 }, showlegend: false,
+         xaxis: { ...plain, range: [0, 1] }, yaxis: { ...plain, range: [0, 1] } }, { staticPlot: true })
+    const stIm = await pixels((await renderFigure(Plotly, stDiv, { ...S, dpi: 300 }, 'png')).blob)
+    const e2 = { centre: at(stIm, Math.floor(stIm.w / 2), Math.floor(stIm.h / 2)),
+                 data0: stDiv.data[0].type }
+
+    // E3. A DSSP-style map: few rows, gaps between them, two cell colours.
+    const gapDiv = document.getElementById('gap')
+    const zc = Array.from({ length: 4 }, (_, i) => Array.from({ length: 6 }, (_, j) => (i + j) % 2))
+    await Plotly.newPlot(gapDiv, [{ z: zc, x: [0, 1, 2, 3, 4, 5], y: [206, 207, 208, 209], type: 'heatmap',
+      colorscale: [[0, '#000000'], [1, '#ff0000']], showscale: false, ygap: 1 }],
+      { width: 500, height: 300, margin: { l: 10, r: 10, t: 10, b: 10 }, plot_bgcolor: '#ffffff',
+        xaxis: plain, yaxis: plain }, { staticPlot: true })
+    // Partial pixels per cell boundary, across a row and down a column.
+    const crossMap = (im) => {
+      const ok = (c) => near(c, [0, 0, 0], 12) || near(c, [255, 0, 0], 12) || near(c, [255, 255, 255], 12)
+      let rowPartial = 0, colPartial = 0, colWhiteRuns = 0, inWhite = false
+      const y = Math.floor(im.h * 0.5 + im.h * 0.125 * 0.5)   // inside a row
+      for (let x = 0; x < im.w; x++) if (!ok(at(im, x, y))) rowPartial++
+      const x = Math.floor(im.w * (1.5 / 6))                  // inside a column
+      for (let yy = 0; yy < im.h; yy++) {
+        const c = at(im, x, yy)
+        if (!ok(c)) colPartial++
+        const w = near(c, [255, 255, 255], 12)
+        if (w && !inWhite) colWhiteRuns++
+        inWhite = w
+      }
+      return { rowPartial, colPartial, colWhiteRuns }
+    }
+    const S3 = { ...S, target: 'figure', widthCm: 8, heightCm: 6 }
+    const mapNew = await renderFigure(Plotly, gapDiv, S3, 'png')
+    const mapNewX = crossMap(await pixels(mapNew.blob))
+    const ctl2 = document.createElement('div'); document.body.appendChild(ctl2)
+    await Plotly.newPlot(ctl2, gapDiv.data, { ...gapDiv.layout, width: mapNew.outer.w, height: mapNew.outer.h },
+                         { staticPlot: true })
+    const ctl2B64 = await Plotly.toImage(ctl2, { format: 'png', width: mapNew.outer.w, height: mapNew.outer.h,
+                                                 scale: DPI_SCALE, imageDataOnly: true })
+    const mapOldX = crossMap(await pixels(b64Blob(ctl2B64)))
+    Plotly.purge(ctl2); ctl2.remove()
+    // In the SVG: the cells as an enlarged exact bitmap, the gaps as lines.
+    const mapSvg = await (await renderFigure(Plotly, gapDiv, { ...S3, format: 'svg' }, 'svg')).blob.text()
+    const imgTag = (mapSvg.match(/<image\b[^>]*>/) || [''])[0]
+    const href = (imgTag.match(/href="([^"]+)"/) || [])[1]
+    let imgW = 0, imgH = 0
+    if (href) { const im = new Image(); im.src = href; await im.decode(); imgW = im.naturalWidth; imgH = im.naturalHeight }
+    const e3 = { neu: mapNewX, old: mapOldX, imgW, imgH,
+                 pixelated: /image-rendering/.test(imgTag),
+                 liveGap: gapDiv.data[0].ygap, liveTraces: gapDiv.data.length }
+
+    // E4. Cost: twenty 2000-frame WebGL replicas and a 30 000-point cloud.
+    const bigDiv = document.getElementById('big')
+    const reps = Array.from({ length: 20 }, (_, k) => {
+      const xs = Array.from({ length: 2000 }, (_, i) => i * 0.5)
+      return { x: xs, y: xs.map(t => 0.4 + 0.1 * Math.sin(t / 7 + k) + 0.05 * Math.sin(t * 3.1 + k * k)),
+               type: 'scattergl', mode: 'lines', line: { width: 1 }, opacity: 0.4 }
+    })
+    const cloud = { x: Array.from({ length: 30000 }, (_, i) => Math.sin(i) * 300 + 500),
+                    y: Array.from({ length: 30000 }, (_, i) => Math.cos(i * 1.3) * 0.2 + 0.4),
+                    type: 'scattergl', mode: 'markers', marker: { size: 3, opacity: 0.5 } }
+    await Plotly.newPlot(bigDiv, [...reps, cloud], { width: 800, height: 480 }, { staticPlot: true })
+    const t1 = performance.now()
+    const bigSvg = await renderFigure(Plotly, bigDiv, { ...base, widthCm: 12, heightCm: 7 }, 'svg')
+    const t2 = performance.now()
+    await renderFigure(Plotly, bigDiv, { ...S, widthCm: 12, heightCm: 7 }, 'png')
+    const t3 = performance.now()
+    const e4 = { svgMs: t2 - t1, pngMs: t3 - t2, svgMB: bigSvg.blob.size / 1e6 }
+
+    const live = { w: gd._fullLayout.width, h: gd._fullLayout.height,
+                   font: gd._fullLayout.font.size, traces: gd.data.length }
+    window.__result = { a, b, c, d, e1, e2, e3, e4, live }
+  } catch (e) {
+    window.__result = { error: String(e && e.stack || e) }
+  }
+})()
+</script>
+</body></html>

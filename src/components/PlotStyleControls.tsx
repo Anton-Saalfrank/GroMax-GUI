@@ -11,7 +11,9 @@
 import React, { useEffect, useState } from 'react'
 import { Settings2, ChevronDown, ChevronUp } from 'lucide-react'
 import { plotTheme } from '../plotTheme'
-import type { SeriesStyle } from '../lib/plotSeries'
+import type { SeriesStyle, ReplicaColourMode } from '../lib/plotSeries'
+import { normaliseFigureExport } from '../lib/figureExport'
+import type { FigureExport, SizeTarget } from '../lib/figureExport'
 import { api } from '../api/client'
 
 export interface PlotStyle {
@@ -31,8 +33,20 @@ export interface PlotStyle {
   fontBold: boolean
   fontItalic: boolean
   meanColor: string
+  /*
+   * How the camera button exports this figure — the same fields as the export
+   * dialog's (lib/figureExport), kept here so a preset carries them: "8.5 cm
+   * axes, 8 pt text, SVG" is as much a part of a journal's house style as the
+   * font. The dialog reads and writes these, so there is one setting, not two.
+   */
   exportFormat: 'svg' | 'png'
-  exportScale: number
+  /** cm; null = as on screen. */
+  exportWidthCm: number | null
+  exportHeightCm: number | null
+  exportTarget: SizeTarget
+  exportDpi: number
+  /** Base text size in the exported file; null = as on screen. */
+  exportFontPt: number | null
 
   // ── Markers (the dots) ──────────────────────────────────────────────────
   markerSymbol: string
@@ -120,7 +134,28 @@ export interface PlotStyle {
   zeroLineWidth: number
   /** '' follows the major grid colour. */
   zeroLineColor: string
+
+  /**
+   * How the per-replica lines get their colour, in Overlay.
+   *
+   * This lived in CompareTab as a loose useState, which meant it was not part
+   * of the figure's style and so could not be saved, could not be restored,
+   * and was silently reset to 'condition' on every reload. It is a decision
+   * about how the figure LOOKS and it travels between projects, so it belongs
+   * here with the rest of the look. Per-replica colour OVERRIDES do not — they
+   * are keyed by condition id, which means nothing in another project.
+   */
+  colorMode: ReplicaColourMode
+
+  /**
+   * What is drawn inside each violin on the Averages chart: the interquartile
+   * range as a thick bar with the median as a white dot, or nothing. Part of
+   * the look, so it travels with a preset like the colour rule above.
+   */
+  violinInner: ViolinInner
 }
+
+export type ViolinInner = 'box' | 'none'
 
 export type GridDash = 'solid' | 'dot' | 'dash' | 'longdash' | 'dashdot'
 
@@ -232,7 +267,11 @@ export function defaultPlotStyle(): PlotStyle {
     fontBold: false, fontItalic: false,
     meanColor: '',
     exportFormat: 'svg',
-    exportScale: 3,
+    exportWidthCm: null,
+    exportHeightCm: null,
+    exportTarget: 'axes',
+    exportDpi: 300,
+    exportFontPt: null,
 
     markerSymbol: 'circle',
     markerSize: 6,
@@ -289,7 +328,65 @@ export function defaultPlotStyle(): PlotStyle {
     showZeroLine: true,
     zeroLineWidth: 1,
     zeroLineColor: '',
+
+    colorMode: 'condition',
+    violinInner: 'box',
   }
+}
+
+/**
+ * The fields that belong to THIS PLOT rather than to a look.
+ *
+ * A preset is a look you reuse — "Nature single column", "my thesis" — so it
+ * has to survive being applied to a different plot. These seven do not: a
+ * title, an axis label and a range describe the specific thing on screen, and
+ * carrying them across means saving a preset on an RMSD plot and then having
+ * it label a SASA plot "RMSD (nm)" and clip it to 0.2–0.4. The label is wrong
+ * and the range hides the data, and neither announces itself — the plot just
+ * looks broken.
+ *
+ * So they are stripped on the way INTO a preset and ignored on the way out.
+ * Ignoring on the way out matters as much as stripping: presets saved before
+ * this existed still have these fields in them, and would still clobber.
+ */
+export const PLOT_SPECIFIC_FIELDS = [
+  'title', 'xlabel', 'ylabel', 'xmin', 'xmax', 'ymin', 'ymax',
+] as const satisfies readonly (keyof PlotStyle)[]
+
+/**
+ * True when nothing about the LOOK has been changed from the built-in defaults.
+ *
+ * Shallow comparison is enough and is checked by the test: every design field
+ * on PlotStyle is a string, number or boolean. If a nested one is ever added,
+ * this silently starts returning false, so the test asserts the shape.
+ *
+ * The plot-specific fields are excluded on purpose — having typed an axis
+ * label is not a reason to refuse to apply a saved look.
+ */
+export function isDefaultStyle(s: PlotStyle): boolean {
+  const d = presetStyle(defaultPlotStyle()) as Record<string, any>
+  const c = presetStyle(s) as Record<string, any>
+  return Object.keys(d).every(k => d[k] === c[k])
+}
+
+/** What actually gets stored under a preset name: the look, nothing else. */
+export function presetStyle(s: PlotStyle): Partial<PlotStyle> {
+  const out: Record<string, any> = { ...s }
+  for (const f of PLOT_SPECIFIC_FIELDS) delete out[f]
+  return out as Partial<PlotStyle>
+}
+
+/**
+ * The look from the preset, the plot-specific fields from what is on screen.
+ *
+ * Normalised through defaultPlotStyle first, because a preset saved before a
+ * field existed comes back with it undefined — and an undefined marker size is
+ * not a default, it is a plot that fails to draw.
+ */
+export function mergePreset(current: PlotStyle, saved: any): PlotStyle {
+  const merged = normalisePlotStyle(presetStyle(normalisePlotStyle(saved)))
+  for (const f of PLOT_SPECIFIC_FIELDS) (merged as any)[f] = current[f]
+  return merged
 }
 
 /**
@@ -300,7 +397,34 @@ export function defaultPlotStyle(): PlotStyle {
  * size is not a default, it is a plot that fails to draw.
  */
 export function normalisePlotStyle(raw: any): PlotStyle {
-  return { ...defaultPlotStyle(), ...(raw && typeof raw === 'object' ? raw : {}) }
+  const merged: any = { ...defaultPlotStyle(), ...(raw && typeof raw === 'object' ? raw : {}) }
+  // Replaced by exportDpi. A PNG "scale" multiplied whatever size the plot
+  // happened to have on screen, so it never named a resolution and cannot be
+  // translated into one; presets saved with it simply get the default dpi.
+  delete merged.exportScale
+  // The export fields share the dialog's validation, so a hand-edited or
+  // older preset cannot carry a size the dialog would refuse.
+  const fe = normaliseFigureExport(figureExportOf(merged))
+  return { ...merged, ...styleExportFields(fe) }
+}
+
+/** The export settings a figure style holds, in the dialog's shape. */
+export function figureExportOf(s: PlotStyle): FigureExport {
+  return {
+    widthCm: s.exportWidthCm ?? null, heightCm: s.exportHeightCm ?? null,
+    target: s.exportTarget, format: s.exportFormat, dpi: s.exportDpi,
+    fontPt: s.exportFontPt ?? null,
+  }
+}
+
+/** The style fields for a set of export settings. */
+export function styleExportFields(fe: FigureExport): Pick<PlotStyle,
+    'exportFormat' | 'exportWidthCm' | 'exportHeightCm' | 'exportTarget'
+    | 'exportDpi' | 'exportFontPt'> {
+  return {
+    exportFormat: fe.format, exportWidthCm: fe.widthCm, exportHeightCm: fe.heightCm,
+    exportTarget: fe.target, exportDpi: fe.dpi, exportFontPt: fe.fontPt,
+  }
 }
 
 /**
@@ -390,17 +514,31 @@ export function styledLayout(s: PlotStyle, defX: string, defY: string, extra: an
   }
 }
 
-/** Plotly config for a styled plot — controls what the camera button saves. */
-export function styledConfig(s: PlotStyle) {
+/**
+ * Plotly config for a styled plot.
+ *
+ * Export settings are no longer here: the camera button opens the export
+ * dialog (plots/Plot.tsx), which takes them from the style directly.
+ */
+export function styledConfig(_s: PlotStyle) {
   return {
     responsive: true,
     displaylogo: false,
-    toImageButtonOptions: {
-      format: s.exportFormat as any,
-      // scale only affects raster output; SVG is resolution-independent
-      scale: s.exportFormat === 'png' ? s.exportScale : 1,
-    },
   }
+}
+
+/**
+ * A typed cm or pt value, or null when empty.
+ *
+ * Only the upper bound is applied here. A lower bound would wipe the box
+ * mid-typing — "1" on the way to "10 pt" is below 4 pt — so small values are
+ * kept as typed and the export ignores them (normaliseFigureExport) until
+ * they become sensible.
+ */
+function cmOrNull(v: string, _lo: number, hi: number): number | null {
+  if (v.trim() === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 && n <= hi ? n : null
 }
 
 const inp: React.CSSProperties = {
@@ -552,26 +690,49 @@ export default function PlotStyleControls({ style, onChange, open, onToggle, ser
   const [note, setNote] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
 
+  /*
+   * Fetched at MOUNT, not when the panel is first opened.
+   *
+   * On open, a default preset is not a default — it is a preset you still have
+   * to go and find, and worse, the dropdown then showed its name beside a plot
+   * drawn with the built-in defaults. The control claimed the preset was
+   * active while none of it had been applied, which is most of what "I'm not
+   * sure which settings get saved" feels like from the outside.
+   */
   useEffect(() => {
-    if (!open || loaded) return
+    if (loaded) return
     setLoaded(true)
     api.config.get()
       .then(c => {
-        setPresets(c?.plot_presets || [])
-        // Applying the default automatically would overwrite whatever the user
-        // has already set up on this plot, so it is offered, not imposed.
-        if (c?.default_preset) setPresetName(c.default_preset)
+        const list = c?.plot_presets || []
+        setPresets(list)
+        const def = c?.default_preset
+        const p = def ? list.find((x: any) => x?.name === def) : undefined
+        if (!p) return
+        setPresetName(def)
+        /*
+         * Applied only if nothing has been styled yet.
+         *
+         * "Default" means where you start, not something that overrules you,
+         * and applying over a choice already made would undo it without
+         * saying so. A pristine style is the one case where there is nothing
+         * to undo — and it is the case that matters, since this runs at mount.
+         */
+        if (isDefaultStyle(style)) onChange(mergePreset(style, p.style))
       })
       .catch(() => { /* styling still works without saved presets */ })
-  }, [open, loaded])
+    // Deliberately keyed on `loaded` alone: this must run exactly once, and
+    // `style` is read inside it to decide whether applying is safe.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded])
 
   const applyPreset = (name: string) => {
     const p = presets.find(x => x.name === name)
     if (!p) return
-    // normalise: a preset saved before a field existed must not leave it
-    // undefined, which would be a plot that fails to draw rather than a default.
-    onChange(normalisePlotStyle(p.style))
-    setNote(`Applied “${name}”.`)
+    // The look from the preset; the title, axis labels and ranges stay as they
+    // are, because those describe the plot in front of you and not a look.
+    onChange(mergePreset(style, p.style))
+    setNote(`Applied “${name}” — title, axis labels and ranges left as they are.`)
   }
 
   const save = async (makeDefault: boolean) => {
@@ -579,7 +740,7 @@ export default function PlotStyleControls({ style, onChange, open, onToggle, ser
     if (!name) { setNote('Give the preset a name first.'); return }
     setBusy(true); setNote(null)
     try {
-      const c = await api.config.savePreset(name, style as any, makeDefault)
+      const c = await api.config.savePreset(name, presetStyle(style) as any, makeDefault)
       setPresets(c?.plot_presets || [])
       setNote(makeDefault ? `Saved “${name}” and set as default.` : `Saved “${name}”.`)
     } catch (e: any) {
@@ -644,6 +805,29 @@ export default function PlotStyleControls({ style, onChange, open, onToggle, ser
             <button onClick={() => { onChange(defaultPlotStyle()); setNote('Reset to defaults.') }}
                     style={presetBtn(false)}>Reset</button>
             {note && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{note}</span>}
+          </div>
+
+          {/*
+            Spelled out because "save a preset" does not say what a preset IS,
+            and the two plausible readings — the whole plot, or only the look —
+            differ on exactly the fields that make an applied preset look
+            broken. A list beats guessing and re-saving.
+          */}
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.6,
+                        marginBottom: 16, paddingLeft: 2 }}>
+            A preset stores the <strong>look</strong>: fonts, colours and
+            background, lines and dashes, markers, bars, error bars, the legend,
+            the axis frame and ticks, major and minor gridlines, the colour-by
+            rule, what is drawn inside a violin, and the export size, text
+            size and format.
+            <br />
+            It leaves the <strong>title, axis labels and axis ranges</strong>{' '}
+            alone — those describe this plot, so carrying them would relabel and
+            clip the next one.
+            <br />
+            Per-series and per-replica colours set by hand are not in it either:
+            they are keyed to this project's conditions and mean nothing
+            elsewhere.
           </div>
 
           <div style={sectionLabel}>Labels &amp; ranges</div>
@@ -979,14 +1163,41 @@ export default function PlotStyleControls({ style, onChange, open, onToggle, ser
                 <option value="png">PNG (raster)</option>
               </select>
             </Field>
-            <Field label="PNG scale">
-              <input type="number" value={style.exportScale} min={1} max={8} step={1}
-                disabled={style.exportFormat !== 'png'}
-                onChange={e => set('exportScale', Math.max(1, +e.target.value || 1))}
-                style={{ ...inp, opacity: style.exportFormat === 'png' ? 1 : 0.4 }} />
+            <Field label="PNG dpi">
+              <select value={style.exportDpi} disabled={style.exportFormat !== 'png'}
+                onChange={e => set('exportDpi', Number(e.target.value))}
+                style={{ ...inp, padding: '3px 4px', opacity: style.exportFormat === 'png' ? 1 : 0.4 }}>
+                {[150, 300, 600, 1200].map(v => <option key={v} value={v}>{v}</option>)}
+              </select>
+            </Field>
+            <Field label="Size of">
+              <select value={style.exportTarget}
+                onChange={e => set('exportTarget', e.target.value as SizeTarget)}
+                style={{ ...inp, padding: '3px 4px' }}>
+                <option value="axes">axes box</option>
+                <option value="figure">whole figure</option>
+              </select>
+            </Field>
+            <Field label="Text (pt)">
+              <input type="number" value={style.exportFontPt ?? ''} min={4} max={72} step={0.5}
+                placeholder="as styled"
+                onChange={e => set('exportFontPt', cmOrNull(e.target.value, 4, 72))} style={inp} />
+            </Field>
+            <Field label="Width (cm)">
+              <input type="number" value={style.exportWidthCm ?? ''} min={0.5} step={0.1}
+                placeholder="on screen"
+                onChange={e => set('exportWidthCm', cmOrNull(e.target.value, 0.5, 100))} style={inp} />
+            </Field>
+            <Field label="Height (cm)">
+              <input type="number" value={style.exportHeightCm ?? ''} min={0.5} step={0.1}
+                placeholder="on screen"
+                onChange={e => set('exportHeightCm', cmOrNull(e.target.value, 0.5, 100))} style={inp} />
             </Field>
             <div style={{ gridColumn: 'span 2', fontSize: 10, color: 'var(--text-muted)', alignSelf: 'end', lineHeight: 1.5, paddingBottom: 4 }}>
-              Use the camera button on the plot to save. SVG scales losslessly and stays editable in Illustrator/Inkscape.
+              The camera button on the plot opens the export with these, and a
+              preview at that size. <strong>Axes box</strong> is the x and y axis
+              length — what lines up between panels. 1 pt of text or line is 1 pt
+              in the file.
             </div>
           </div>
 

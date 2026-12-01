@@ -117,6 +117,32 @@ app.include_router(contact_router,    prefix="/api/contacts", tags=["contacts"])
 app.include_router(chimerax_router,   prefix="/api/chimerax", tags=["chimerax"])
 app.include_router(structure_router,  prefix="/api/structure", tags=["structure"])
 
+#
+# Unknown /api endpoints: a 404 that says what happened.
+#
+# Registered after every real router, so a genuine route always wins — Starlette
+# prefers a full method+path match over one found earlier.
+#
+# WHAT THIS FIXES
+# Without it, a POST to an endpoint this backend does not have fell through to
+# the SPA catch-all, which is registered for GET only. Starlette then answered
+# "405 Method Not Allowed" — which says the endpoint exists and was called
+# wrongly, the opposite of the truth, and sends you looking at your request
+# instead of at the fact that the running backend is older than the UI talking
+# to it. That is exactly the situation after an update, when the frontend
+# reloads and the Python process does not.
+#
+@app.api_route("/api/{rest:path}", include_in_schema=False,
+               methods=["POST", "PUT", "PATCH", "DELETE"])
+def api_unknown_endpoint(rest: str):
+    raise HTTPException(
+        status_code=404,
+        detail=(f"This backend has no /api/{rest} endpoint (version "
+                f"{__version__}). If the app was just updated, the Python "
+                f"backend is probably still the old one — quit GroMax GUI "
+                f"completely and start it again."))
+
+
 # ─── Health & info ────────────────────────────────────────────────────────────
 
 @app.get("/health")

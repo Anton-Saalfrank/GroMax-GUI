@@ -29,12 +29,9 @@ subtly wrong figure.
 
 import logging
 import re
-import shutil
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -401,23 +398,21 @@ def detect():
     ChimeraX is NOT bundled — same reasoning as GROMACS: it's large, and users
     have their own installation they want used.
     """
-    candidates = ["ChimeraX", "chimerax"]
-    for name in candidates:
-        found = shutil.which(name)
-        if found:
-            return {"found": True, "path": found}
+    #
+    # Delegated, deliberately.
+    #
+    # This used to keep its own list, whose macOS entry was
+    # "/Applications/ChimeraX.app/Contents/MacOS/ChimeraX" — a path that does
+    # not exist on any machine with a real install, because the bundle is
+    # named for its version (ChimeraX-1.10-rc2025.06.01.app). So this reported
+    # "not found" while two copies of ChimeraX sat in /Applications. One
+    # lookup now, in external_view, which globs for versioned bundles.
+    #
+    from .external_view import find_viewer
 
-    guesses = []
-    if sys.platform == "darwin":
-        guesses = ["/Applications/ChimeraX.app/Contents/MacOS/ChimeraX"]
-    elif sys.platform.startswith("win"):
-        guesses = [r"C:\Program Files\ChimeraX\bin\ChimeraX.exe"]
-    elif sys.platform.startswith("linux"):
-        guesses = ["/usr/bin/chimerax", "/usr/local/bin/chimerax",
-                   "/opt/UCSF/ChimeraX/bin/ChimeraX"]
-    for g in guesses:
-        if Path(g).exists():
-            return {"found": True, "path": g}
+    found = find_viewer("chimerax")
+    if found:
+        return {"found": True, "path": found}
 
     return {
         "found": False,
