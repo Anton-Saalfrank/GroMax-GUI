@@ -203,6 +203,51 @@ node /tmp/gromax_axisdecor.mjs > /tmp/gromax_axisdecor.log 2>&1 \
   || { cat /tmp/gromax_axisdecor.log; exit 1; }
 tail -1 /tmp/gromax_axisdecor.log
 
+echo "→ Averaging window (unequal run lengths)"
+./node_modules/.bin/esbuild src/lib/__tests__/avgWindow.test.ts --bundle \
+  --platform=node --format=esm --outfile=/tmp/gromax_avgwin.mjs \
+  --log-level=warning > /dev/null 2>&1 \
+  || { echo "  esbuild failed"; exit 1; }
+node /tmp/gromax_avgwin.mjs > /tmp/gromax_avgwin.log 2>&1 \
+  || { cat /tmp/gromax_avgwin.log; exit 1; }
+tail -1 /tmp/gromax_avgwin.log
+
+echo "→ Violins (per-run distributions on the Averages chart)"
+./node_modules/.bin/esbuild src/lib/__tests__/violin.test.ts --bundle \
+  --platform=node --format=esm --outfile=/tmp/gromax_violin.mjs \
+  --log-level=warning > /dev/null 2>&1 \
+  || { echo "  esbuild failed"; exit 1; }
+node /tmp/gromax_violin.mjs > /tmp/gromax_violin.log 2>&1 \
+  || { cat /tmp/gromax_violin.log; exit 1; }
+tail -1 /tmp/gromax_violin.log
+
+echo "→ DSSP map classes (named colours, simplified view)"
+./node_modules/.bin/esbuild src/lib/__tests__/ssClasses.test.ts --bundle \
+  --platform=node --format=esm --outfile=/tmp/gromax_ssclasses.mjs \
+  --log-level=warning > /dev/null 2>&1 \
+  || { echo "  esbuild failed"; exit 1; }
+node /tmp/gromax_ssclasses.mjs > /tmp/gromax_ssclasses.log 2>&1 \
+  || { cat /tmp/gromax_ssclasses.log; exit 1; }
+tail -1 /tmp/gromax_ssclasses.log
+
+echo "→ Figure export maths (cm, pt, DPI, axes fitting)"
+./node_modules/.bin/esbuild src/lib/__tests__/figureExport.test.ts --bundle \
+  --platform=node --format=esm --outfile=/tmp/gromax_figexport_unit.mjs \
+  --log-level=warning > /dev/null 2>&1 \
+  || { echo "  esbuild failed"; exit 1; }
+node /tmp/gromax_figexport_unit.mjs > /tmp/gromax_figexport_unit.log 2>&1 \
+  || { cat /tmp/gromax_figexport_unit.log; exit 1; }
+tail -1 /tmp/gromax_figexport_unit.log
+
+echo "→ Figure presets (what a preset carries, what it leaves alone)"
+./node_modules/.bin/esbuild src/lib/__tests__/plotPresets.test.ts --bundle \
+  --platform=node --format=esm --outfile=/tmp/gromax_presets.mjs \
+  --log-level=warning > /dev/null 2>&1 \
+  || { echo "  esbuild failed"; exit 1; }
+node /tmp/gromax_presets.mjs > /tmp/gromax_presets.log 2>&1 \
+  || { cat /tmp/gromax_presets.log; exit 1; }
+tail -1 /tmp/gromax_presets.log
+
 echo "→ Axis locking, metric grouping and panel geometry"
 ./node_modules/.bin/esbuild src/lib/__tests__/axisLock.test.ts --bundle \
   --platform=node --format=esm --outfile=/tmp/gromax_axislock.mjs \
@@ -254,6 +299,19 @@ echo "→ Cavity from a surface click"
 python3 backend/tests/test_cavity_at.py > /tmp/gromax_cavityat.log 2>&1 \
   || { cat /tmp/gromax_cavityat.log; exit 1; }
 tail -1 /tmp/gromax_cavityat.log
+
+echo "→ Figure export: physical size and sharpness (real window)"
+# Plotly picks its own margins from measured text, so whether the axes box
+# lands at the requested cm is only known after a real layout pass.
+if [ -z "$CI" ] && [ -x ./node_modules/.bin/electron ]; then
+  ( unset ELECTRON_RUN_AS_NODE
+    ./node_modules/.bin/electron electron/figure-export-test/main.js ) \
+      > /tmp/gromax_figexport.log 2>&1 \
+    || { grep -vE "^\[|Warning|DevTools" /tmp/gromax_figexport.log; exit 1; }
+  grep -E "^ALL PASS|FAILED" /tmp/gromax_figexport.log | head -2
+else
+  echo "  (no Electron or running in CI — skipping)"
+fi
 
 echo "→ Surface picking (real WebGL window)"
 # Needs a GPU context and a window server, so it is skipped on a headless CI
@@ -317,6 +375,16 @@ if python3 -c "import scipy" 2>/dev/null; then
 else
   echo "  (scipy not installed — skipping)"
 fi
+
+echo "→ Opening snapshots in ChimeraX / PyMOL"
+python3 backend/tests/test_external_view.py > /tmp/gromax_extview.log 2>&1 \
+  || { cat /tmp/gromax_extview.log; exit 1; }
+tail -1 /tmp/gromax_extview.log
+
+echo "→ DSSP rows, columns and context (real gmx dssp)"
+python3 backend/tests/test_dssp.py > /tmp/gromax_dssp.log 2>&1 \
+  || { cat /tmp/gromax_dssp.log; exit 1; }
+tail -1 /tmp/gromax_dssp.log
 
 echo "→ Static route confinement (path traversal)"
 python3 backend/tests/test_static_confinement.py > /tmp/gromax_static.log 2>&1 \

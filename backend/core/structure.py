@@ -33,6 +33,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
+from . import external_view
 from .chimerax import _per_residue_series, flat_to_bio
 from .gmx import get_cached_result, run_gmx
 from .session import ChainDef, load_state, session_dir
@@ -836,10 +837,166 @@ async def get_frame(req: FrameRequest):
                 actual_ns = None
         break
 
+    #
+    # Write the RENUMBERED frame beside the raw one.
+    #
+    # out_pdb holds trjconv's output, which is in GROMACS' flat numbering —
+    # not what the app shows and not what the user's own residue numbering
+    # says. Handing that file to ChimeraX gives a structure whose residue 269
+    # is a different residue from the app's 269, in a figure where the whole
+    # point may be Y269C. The file that leaves this app has to be the one the
+    # app was showing, so it is written here rather than existing only as an
+    # HTTP response body.
+    #
+    bio_pdb = out_pdb.with_name(f"{out_pdb.stem}_bio.pdb")
+    if not bio_pdb.is_file() or bio_pdb.stat().st_mtime < out_pdb.stat().st_mtime:
+        bio_pdb.write_text(pdb)
+
     return {
         "pdb": pdb,
+        "path": str(bio_pdb),
         "requested_ns": req.time_ns,
         "actual_ns": actual_ns,
         "group": group,
         "warnings": warnings,
+    }
+
+
+# ─── Handing a snapshot to the user's own viewer ──────────────────────────────
+#
+# WHY THIS IS AN ENDPOINT AND NOT ELECTRON IPC
+# The backend runs on the user's own machine in both the packaged app and the
+# browser mode, so `open`/`xdg-open` here reaches the same desktop either way —
+# and /api/files/reveal already works on exactly that basis. Doing it through
+# the renderer instead would mean re-adding a shell handler to the Electron
+# preload, which is what the note in electron/main.js exists to prevent.
+#
+# WHY IT TAKES AN IDENTITY AND NOT A PATH
+# Opening a file asks the OS to launch a program chosen by its extension. A
+# path supplied by the caller would make this "run a program of your choosing",
+# so the caller sends the same five fields a snapshot already carries and the
+# path is constructed here, inside the session's own directory, and checked
+# against it before anything is opened.
+
+class FrameViewRequest(BaseModel):
+    """What the in-app viewer was showing, so the script can reproduce it."""
+    rep: str = "cartoon"
+    color_scheme: str = "chainname"
+    filters: dict = {}
+    # [{chain, resnum, resname?, atom?}] — the residues picked in the app.
+    selection: list[dict] = []
+    selection_color: str = "#f7d24f"
+    #
+    # The named colour overlays, already resolved to residues by the renderer.
+    # [{name, color, rep, opacity, side_chains_only, color_base, residues[]}]
+    #
+    highlights: list[dict] = []
+
+
+class OpenFrameRequest(FrameRequest):
+    #: 'default' hands the file to whatever the OS has registered; naming a
+    #: viewer opens that viewer's own script, which is the only way the view
+    #: actually travels. Anything else is rejected rather than passed through.
+    app: str = "default"
+    write_scripts: bool = True
+    view: Optional[FrameViewRequest] = None
+    #: Purely for the comment at the top of the script.
+    label: str = ""
+
+
+def _within(path: Path, root: Path) -> bool:
+    """True when `path` is inside `root`, symlinks and `..` resolved first."""
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+@router.post("/open-frame")
+async def open_frame(req: OpenFrameRequest):
+    """
+    Dump a snapshot and open it in the user's molecular viewer.
+
+    Writes the frame, writes a ChimeraX .cxc and a PyMOL .pml reproducing the
+    app's current view, and then opens one of them. Which one depends on `app`:
+
+      'default'  — the frame itself, via the OS's registered handler for .pdb.
+                   Respects the user's own choice of viewer, but a bare PDB
+                   carries no view, so the scripts are reported for them to
+                   open next.
+      'chimerax' — the .cxc, in ChimeraX. The view travels.
+      'pymol'    — the .pml, in PyMOL. Likewise.
+    """
+    if req.app not in ("default", "chimerax", "pymol"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown viewer '{req.app}'. Use 'default', 'chimerax' "
+                   f"or 'pymol'.")
+
+    # Reuses the cached dump, so asking to open a snapshot you are already
+    # looking at costs nothing.
+    frame = await get_frame(FrameRequest(
+        session_id=req.session_id, condition_id=req.condition_id,
+        replica_index=req.replica_index, time_ns=req.time_ns,
+        include_solvent=req.include_solvent))
+
+    pdb_path = Path(frame["path"])
+    root = session_dir(req.session_id)
+    if not _within(pdb_path, root):
+        # Unreachable by construction; here because "unreachable" is how every
+        # path-confinement bug starts.
+        raise HTTPException(status_code=500,
+                            detail="Refusing to open a file outside the project.")
+
+    shown = frame.get("actual_ns")
+    when = f"{shown:g} ns" if isinstance(shown, (int, float)) else f"{req.time_ns:g} ns"
+    state = load_state(req.session_id)
+    cond = (state.conditions or {}).get(req.condition_id)
+    cond_name = getattr(cond, "name", None) or req.condition_id
+
+    v = req.view or FrameViewRequest()
+    spec = external_view.ViewSpec(
+        rep=v.rep, color_scheme=v.color_scheme, filters=v.filters or {},
+        selection=v.selection or [], selection_color=v.selection_color,
+        highlights=v.highlights or [],
+        title=req.label or f"{cond_name}, replica {req.replica_index}, {when}",
+        source_note=(f"Frame dumped from replica {req.replica_index} of "
+                     f"{cond_name} at {when}"
+                     + ("" if req.include_solvent else ", protein only")),
+    )
+
+    scripts: dict[str, Optional[str]] = {"chimerax": None, "pymol": None}
+    if req.write_scripts:
+        stem = pdb_path.stem
+        for name, build in (("chimerax", external_view.chimerax_script),
+                            ("pymol", external_view.pymol_script)):
+            suffix = ".cxc" if name == "chimerax" else ".pml"
+            out = pdb_path.with_name(f"{stem}{suffix}")
+            try:
+                out.write_text(build(str(pdb_path), spec))
+                scripts[name] = str(out)
+            except OSError as e:
+                log.warning("could not write %s script: %s", name, e)
+
+    # What gets opened: the viewer's own script when one was named, since that
+    # is what carries the view; otherwise the coordinates.
+    target = pdb_path
+    app: Optional[str] = None
+    if req.app != "default":
+        app = req.app
+        script = scripts.get(req.app)
+        if script:
+            target = Path(script)
+
+    result = external_view.open_in_default_app(target, app=app)
+    return {
+        **result,
+        "opened": str(target) if result.get("ok") else None,
+        "pdb": str(pdb_path),
+        "scripts": scripts,
+        "viewers": external_view.detect_viewers(),
+        "actual_ns": frame.get("actual_ns"),
+        "requested_ns": req.time_ns,
+        "warnings": frame.get("warnings") or [],
     }

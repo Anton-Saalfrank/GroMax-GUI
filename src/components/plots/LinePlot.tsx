@@ -20,6 +20,9 @@ import { DEFAULT_SCALE, resolveRange, statsFromMatrix } from '../../lib/heatmapS
 import type { MatrixStats, ScaleSettings } from '../../lib/heatmapScale'
 import type { AnalysisResult } from '../../types'
 import { PLOT_CONFIG, getPlotBg, getAxis, navBtn } from './shared'
+import { ssClassesFor, ssView, remapCodes, stepColorscale, cellLabels,
+         rowComposition, bioAxis } from '../../lib/ssClasses'
+import type { SsDetail } from '../../lib/ssClasses'
 
 /**
  * The two halves of a dragged box on a correlation matrix.
@@ -114,7 +117,7 @@ export function LinePlot({ results, showSd, showReplicas }: {
 // Matrices are large, so they're NOT included in the bulk results payload.
 // This component fetches the matrix for the selected replica on demand.
 export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStats,
-                              onAnalysisCreated, baselines }: {
+                              onAnalysisCreated, baselines, ssDetail = 'full' }: {
   r: AnalysisResult; cacheKey?: string; sessionId?: string
   /** Colour-scale settings, shared by every map in the block. */
   scale?: ScaleSettings
@@ -131,6 +134,12 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
    * keeps a real difference between conditions visible — see rowNormalise.ts.
    */
   baselines?: RowBaselineBundle | null
+  /**
+   * For a categorical map (DSSP): every type, or helix / strand / other.
+   * Shared by the block like the colour scale, so two conditions side by side
+   * are never drawn at different levels of detail.
+   */
+  ssDetail?: SsDetail
 }) {
   // Memoised: the `|| []` builds a fresh array whenever replica_indices is
   // absent, which made every memo depending on it recompute each render.
@@ -250,7 +259,17 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
    * their own median — a number with no meaning — and the axes are not even
    * the same kind of thing, so the control simply is not there for those.
    */
-  const normMode: NormMode = (timeX && normBase !== 'none') ? normScale : 'none'
+  /*
+   * A CATEGORICAL map — DSSP, where each cell is a structure TYPE. Its numbers
+   * are labels, not amounts: the mean of a helix and a strand is not anything,
+   * so every control below that does arithmetic on the values (normalising
+   * rows, clipping a colour range, a value histogram, correlating against a
+   * trace) is switched off for it rather than left to produce nonsense.
+   */
+  const categorical = Boolean(r.categorical
+    && ((shown as any)?.categories || r.categories)?.length)
+  const normMode: NormMode = (timeX && !categorical && normBase !== 'none')
+    ? normScale : 'none'
 
   /** The baseline the chosen source resolves to, or null for per-map rows. */
   const baseline: RowBaseline | null = useMemo(() => {
@@ -267,7 +286,18 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
   const normalised = useMemo(
     () => normaliseRows(rawZ as number[][], normMode, baseline),
     [rawZ, normMode, baseline])
-  const z = normMode === 'none' ? rawZ : normalised.z
+  const fullClasses = useMemo(
+    () => (categorical
+      ? ssClassesFor((shown as any)?.categories || r.categories,
+                     (shown as any)?.category_codes || (r as any).category_codes)
+      : []),
+    [categorical, shown, r])
+  const ssv = useMemo(() => ssView(fullClasses, ssDetail), [fullClasses, ssDetail])
+  /** What is drawn: the stored codes, regrouped when simplified. */
+  const catZ = useMemo(
+    () => (categorical ? remapCodes(rawZ as number[][], ssv.map) : null),
+    [categorical, rawZ, ssv])
+  const z = categorical ? catZ : normMode === 'none' ? rawZ : normalised.z
 
   /*
    * The backend's own axes, when it sent them.
@@ -282,12 +312,6 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
     return Array.from({ length: nCols }, (_, i) => i)
   }, [nCols, shown])
 
-  const axisY = useMemo(() => {
-    const given = shown?.y
-    if (Array.isArray(given) && given.length === nRows) return given as number[]
-    return Array.from({ length: nRows }, (_, i) => i)
-  }, [nRows, shown])
-
   /**
    * One residue identity per matrix ROW, when the analysis could supply them.
    *
@@ -298,6 +322,25 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
     const given = shown?.residues
     return Array.isArray(given) && given.length === nRows ? given : null
   }, [nRows, shown])
+
+  /*
+   * A DSSP map is read by residue NUMBER — "does 269 stay helical" — so its
+   * rows are labelled with the biological numbers when they are one chain.
+   * Only for the categorical map: the other residue maps keep their axes, and
+   * a square matrix must keep x and y the same kind of number.
+   */
+  const bio = useMemo(() => (categorical ? bioAxis(residues) : null),
+                      [categorical, residues])
+
+  const axisY = useMemo(() => {
+    if (bio && bio.y.length === nRows) return bio.y
+    const given = shown?.y
+    if (Array.isArray(given) && given.length === nRows) return given as number[]
+    return Array.from({ length: nRows }, (_, i) => i)
+  }, [nRows, shown, bio])
+  const yTitle = bio?.chain
+    ? `${shown?.ylabel || r.ylabel || 'Residue'} (chain ${bio.chain})`
+    : (shown?.ylabel || r.ylabel || '')
 
   /*
    * If the backend measured this analysis, use that — it pooled EVERY replica,
@@ -366,7 +409,7 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
   // units without changing its label.
   const hist = useMemo(() => {
     const z = rawZ
-    if (!showHist || !Array.isArray(z)) return null
+    if (!showHist || !Array.isArray(z) || categorical) return null
     const vals: number[] = []
     // A rectangular map has no diagonal to exclude and no symmetry to halve, so
     // take every cell; the upper-triangle walk below is only right for a square
@@ -382,7 +425,27 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
         if (typeof v === 'number' && isFinite(v)) vals.push(v)
       }
     return vals
-  }, [rawZ, showHist, timeX])
+  }, [rawZ, showHist, timeX, categorical])
+
+  /*
+   * The categorical counterpart of the value histogram: for each residue, the
+   * share of frames it spends in each type. This is the summary a DSSP map is
+   * usually reduced to in a paper, and the honest one — a histogram of the
+   * codes would treat "turn" as lying between "PPII" and "bend".
+   */
+  const composition = useMemo(() => {
+    if (!showHist || !categorical || !catZ) return null
+    const frac = rowComposition(catZ, ssv.classes.length)
+    return ssv.classes
+      .map((c, k) => ({
+        x: axisY, y: frac.map(row => +(row[k] * 100).toFixed(2)),
+        type: 'bar', name: c.label, marker: { color: c.colour,
+          line: { color: 'rgba(0,0,0,0.25)', width: 0.5 } },
+        hovertemplate: `residue %{x}<br>${c.label}: %{y:.1f}% of frames<extra></extra>`,
+      }))
+      // A type no residue ever takes would only add a legend entry.
+      .filter(t => t.y.some(v => v > 0))
+  }, [showHist, categorical, catZ, ssv, axisY])
 
   /**
    * Region-selection is only offered when a row can name a residue.
@@ -455,7 +518,7 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
           conditionName: shown?.condition_name || '',
           replicaIndex,
           timeNs: centre,
-          label: `rolling RMSF ${describeResidues(picks)}`,
+          label: `${categorical ? 'DSSP' : 'rolling RMSF'} ${describeResidues(picks)}`,
           includeSolvent: false,
         })
         setRegionNote(
@@ -631,7 +694,8 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
           background: showHist ? 'var(--bg-elevated)' : 'var(--bg-surface)',
           color: showHist ? 'var(--text-primary)' : 'var(--text-muted)',
           border: `1px solid ${showHist ? 'var(--border-light)' : 'var(--border)'}`,
-        }}>{r.diverging ? 'Value distribution'
+        }}>{categorical ? 'Per-residue composition'
+            : r.diverging ? 'Value distribution'
             : timeX ? 'RMSF distribution' : 'RMSD distribution'}</button>
 
         {canSelectRegions && (
@@ -690,7 +754,9 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
             </span>
           )}
 
-          {overlayKey && (
+          {/* Not for a categorical map: a correlation coefficient needs the
+              map's values to be amounts, and DSSP's are labels. */}
+          {overlayKey && !categorical && (
             <>
               <button
                 onClick={runCorrelation}
@@ -795,7 +861,7 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
       )}
 
       {/* Per-residue normalisation. Only meaningful on a residue-by-time map. */}
-      {timeX && nRows > 0 && (
+      {timeX && !categorical && nRows > 0 && (
         <div style={{ marginBottom: 8 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8,
                           fontSize: 11, color: 'var(--text-secondary)',
@@ -879,6 +945,36 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
         </div>
       )}
 
+      {/* What the backend wants said about this map — and, for a DSSP result
+          computed before the rows were fixed, what is wrong with it. */}
+      {categorical && (() => {
+        const notes: string[] = Array.isArray((shown as any)?.notes)
+          ? (shown as any).notes : []
+        const legacy = !(shown as any)?.dssp_context && !(r as any).dssp_context
+        if (!notes.length && !legacy) return null
+        return (
+          <div style={{ fontSize: 11, lineHeight: 1.55, marginBottom: 6,
+                        padding: '7px 10px', borderRadius: 5,
+                        background: 'rgba(247,159,79,0.10)',
+                        border: '1px solid var(--border)',
+                        color: 'var(--text-secondary)' }}>
+            {legacy && (
+              <div>
+                <strong style={{ color: 'var(--amber)' }}>Computed by an earlier
+                version — re-run it to fix three things.</strong>{' '}
+                Rows are numbered by position in the selection (1 = its first
+                residue), not by residue number; columns are frame numbers, not
+                ns; and if the selection was part of the protein, DSSP ran on it
+                alone, so residues at its edges whose helix or strand partners
+                lie outside it read as turn or loop. A re-run computes DSSP on
+                the whole protein and keeps your residues.
+              </div>
+            )}
+            {notes.map((n, i) => <div key={i}>{n}</div>)}
+          </div>
+        )
+      })()}
+
       <Plot
         data={[{
           z, x: axisX, y: axisY, type: 'heatmap',
@@ -896,11 +992,28 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
            * meaning and a sequential scale would read it as "low to high"
            * flexibility — exactly the reading this view exists to remove.
            */
-          ...(normMode !== 'none'
+          /*
+           * A CATEGORICAL map gets one flat colour per type, centred bands
+           * (-0.5 .. n-0.5, so no integer sits on a colour boundary) and a
+           * colour bar that NAMES the types instead of numbering them. Nothing
+           * from the shared colour range applies: clipping categories would
+           * merge them.
+           */
+          ...(categorical
+            ? { colorscale: stepColorscale(ssv.classes.map(c => c.colour)),
+                zmin: -0.5, zmax: ssv.classes.length - 0.5,
+                text: cellLabels(catZ || [], ssv.classes),
+                hovertemplate: `${bio?.chain ? bio.chain + ':' : 'residue '}%{y}`
+                  + `<br>${timeX ? '%{x:.2f} ns' : 'frame %{x}'}`
+                  + '<br><b>%{text}</b><extra></extra>',
+                // Thin gaps between rows when there are few of them, so a
+                // single residue reads as a band of its own.
+                ygap: nRows <= 60 ? 1 : 0 }
+            : normMode !== 'none'
             ? { colorscale: 'RdBu', reversescale: true, zmid: normalised.neutral }
             : r.diverging
             ? { colorscale: 'RdBu', reversescale: true, zmid: 0 }
-            : { colorscale: r.categorical ? 'Portland' : 'Viridis' }),
+            : { colorscale: 'Viridis' }),
           /*
            * An EXPLICIT range, shared with every other map in this block.
            *
@@ -921,15 +1034,24 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
            * shared in spirit: every map here computes it the same way from a
            * percentile, so two conditions remain comparable AS normalised maps.
            */
-          ...(normMode !== 'none'
+          ...(categorical ? {}
+            : normMode !== 'none'
             ? (normalised.limit
                 ? { zmin: normalised.neutral - normalised.limit,
                     zmax: normalised.neutral + normalised.limit }
                 : {})
             : range ? { zmin: range.zmin, zmax: range.zmax } : {}),
-          colorbar: { title: { text: normMode !== 'none' ? normalised.zlabel
+          colorbar: { title: { text: categorical ? 'DSSP'
+                                     : normMode !== 'none' ? normalised.zlabel
                                      : (shown?.zlabel || r.zlabel || ''),
                                side: 'right' },
+                      ...(categorical ? {
+                        tickmode: 'array',
+                        tickvals: ssv.classes.map((_, i) => i),
+                        ticktext: ssv.classes.map(c =>
+                          ssDetail === 'simple' ? c.label : `${c.label} (${c.letter})`),
+                        ticks: '',
+                      } : {}),
                       thickness: 12, len: 0.9,
                       // Leave room for the overlay's own axis on the right.
                       x: overlay ? 1.12 : 1.02 },
@@ -968,7 +1090,7 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
           title: { text: `${shown?.title || r.title || ''}${repLabel ? ` — ${repLabel}` : ''}`, font: { color: plotTheme().title, size: 13 } },
           xaxis: { title: { text: shown?.xlabel || r.xlabel || '' }, ...getAxis(),
                    ...(view.x ? { range: view.x } : { autorange: true }) },
-          yaxis: { title: { text: shown?.ylabel || r.ylabel || '' }, ...getAxis(),
+          yaxis: { title: { text: yTitle }, ...getAxis(),
                    ...(view.y ? { range: view.y } : { autorange: true }) },
           // The overlay gets its own scale on the right: RMSF in nm and a
           // minimum distance in nm are both "nm" but not the same quantity, and
@@ -992,6 +1114,21 @@ export function HeatmapPlot({ r, cacheKey, sessionId, scale, pooledStats, onStat
           dragmode: canSelectRegions ? dragMode : 'zoom',
         }} />
 
+      {showHist && composition && composition.length > 0 && (
+        <Plot
+          data={composition as any}
+          config={PLOT_CONFIG} useResizeHandler style={{ width: '100%' }}
+          layout={{
+            autosize: true, uirevision: 'keep', height: 240, barmode: 'stack',
+            bargap: 0.08, margin: { l: 60, r: 20, t: 24, b: 42 }, ...getPlotBg(),
+            title: { text: `Share of frames in each type — ${repLabel || r.condition_name}`,
+                     font: { color: plotTheme().title, size: 11 } },
+            xaxis: { title: { text: yTitle || 'Residue' }, ...getAxis() },
+            yaxis: { title: { text: '% of frames' }, range: [0, 100], ...getAxis() },
+            showlegend: true,
+            legend: { orientation: 'h' as const, y: -0.3, font: { size: 10 } },
+          }} />
+      )}
       {showHist && hist && hist.length > 0 && (
         <Plot
           data={[{ x: hist, type: 'histogram', nbinsx: 60, marker: { color: r.colour, opacity: 0.75 } }]}

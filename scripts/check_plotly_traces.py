@@ -3,7 +3,7 @@
 Every Plotly trace type the app draws must be registered in the partial bundle.
 
 WHY THIS CHECK EXISTS
-src/components/plots/Plot.ts ships only the trace types this app uses, which is
+src/components/plots/Plot.tsx ships only the trace types this app uses, which is
 what keeps maplibre-gl (and its critical XSS advisory) out of the build. The
 cost of that is a silent failure mode: Plotly does NOT throw on an unregistered
 trace type. It falls back to the default `scatter` module and draws nothing —
@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLOT_TS = ROOT / "src" / "components" / "plots" / "Plot.ts"
+PLOT_TS = ROOT / "src" / "components" / "plots" / "Plot.tsx"
 LIB = ROOT / "node_modules" / "plotly.js" / "lib"
 
 if not LIB.is_dir():

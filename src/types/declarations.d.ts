@@ -1,4 +1,4 @@
-// The partial Plotly bundle (see components/plots/Plot.ts). plotly.js ships no
+// The partial Plotly bundle (see components/plots/Plot.tsx). plotly.js ships no
 // types for its lib/ entry points, and the app never touches the Plotly object
 // directly — it only hands it to createPlotlyComponent — so `any` here costs
 // nothing that stricter typing would have caught.

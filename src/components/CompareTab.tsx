@@ -5,7 +5,7 @@ import { useStore } from '../store'
 import { api } from '../api/client'
 import { plotTheme } from '../plotTheme'
 import PlotStyleControls, { PlotStyle, defaultPlotStyle, styledLayout, styledConfig,
-         errorBarStyle, axisDecor } from './PlotStyleControls'
+         errorBarStyle, axisDecor, figureExportOf, styleExportFields } from './PlotStyleControls'
 import { resolveSeriesStyle, seriesMarker, seriesMarkerArray, seriesBar,
          seriesBarArray, seriesId, replicaLineColour, repeatColourKey,
          toHexColour } from '../lib/plotSeries'
@@ -25,6 +25,10 @@ import { RepeatDetailPanel } from './plots/RepeatDetailPanel'
 import { RepeatAxisPanel } from './plots/RepeatAxisPanel'
 import type { AxisRow } from './plots/RepeatAxisPanel'
 import { MetricSelect } from './plots/MetricSelect'
+import { AvgWindowControls } from './plots/AvgWindowControls'
+import { FULL_WINDOW, replicaStats, sdOf, windowCoverage, windowedY } from '../lib/avgWindow'
+import { violinStats, violinOutline, violinSlots, withAlpha, bySetupOrder } from '../lib/violin'
+import type { AvgWindow } from '../lib/avgWindow'
 import { DEFAULT_AXIS_LOCK, extentOf, mergeExtents, resolveAxisRange }
   from '../lib/axisLock'
 import type { AxisLock, Extent } from '../lib/axisLock'
@@ -145,9 +149,23 @@ export default function CompareTab() {
   /** Show the statistics panel under the plot, where it applies. */
   const [showStats, setShowStats] = useState(true)
   const [statTest, setStatTest] = useState<TestKind>('welch')
-  const [colorMode, setColorMode] = useState<ColorMode>('condition')
   const [maxLag, setMaxLag] = useState(500)
-  const [barStyle, setBarStyle] = useState<'per_condition' | 'per_replica'>('per_condition')
+  /*
+   * The stretch each run is averaged over, on the Averages chart.
+   *
+   * Empty bounds mean each run's full length, which is what this did before
+   * and is right when the runs are the same length. They are not here: three
+   * replicas per condition were extended by 2 µs, so those three averaged over
+   * 5 µs and the rest over 3, and part of the spread between the dots was just
+   * the difference in run length.
+   */
+  const [avgWindow, setAvgWindow] = useState<AvgWindow>(FULL_WINDOW)
+  /*
+   * 'violin' draws each run's DISTRIBUTION of frames rather than one number
+   * for it — for a mindist or a SASA, whether a run sits in one state or
+   * flips between two is invisible in a mean and obvious in a violin.
+   */
+  const [barStyle, setBarStyle] = useState<'per_condition' | 'per_replica' | 'violin'>('per_condition')
   const [barMetrics, setBarMetrics] = useState<string[]>([])
   // Filtered analysis: filter frames by a condition on filterMetric, then
   // report the pass-fraction, or the conditional mean of a target metric.
@@ -277,6 +295,16 @@ export default function CompareTab() {
     setter(n)
   }
 
+  /*
+   * The colour-by rule reads off the figure style, not a useState of its own.
+   *
+   * It was local state, so it was not part of the figure's look: it could not
+   * be saved in a preset and it silently reset to 'condition' on reload, which
+   * undid a deliberate choice without saying so. Read-only alias here so the
+   * call sites below stay as they were.
+   */
+  const colorMode: ColorMode = style.colorMode
+
   const activeMetrics = (mode==='correlation'||mode==='crosscorr') ? [metricA, metricB] : [metricA]
   const uniqMetrics = Array.from(new Set(activeMetrics.filter(Boolean)))
 
@@ -297,6 +325,36 @@ export default function CompareTab() {
         repIndex, repOrder: repIdx, total, tFrac,
       }),
     [colorMode, repeatColours])
+
+  /*
+   * One replica's colour, from its result — the SINGLE place that turns a run
+   * into the colour it is drawn in.
+   *
+   * The Overlay lines, the Replicas panel swatches and the violins all call
+   * this. They used to assemble the arguments to repColour each on their own,
+   * and the arguments are easy to get subtly wrong: the condition colour must
+   * be resolved through the series style (so a "Series colour" override
+   * reaches the runs), its palette fallback is indexed by the result's
+   * position in byKey — NOT by where the condition is drawn — and `idx`
+   * counts every replica, excluded ones included, so excluding rep 2 does not
+   * repaint reps 3 to 10. A violin computed any other way would be coloured
+   * differently from its own line in the Overlay, which is the one thing it
+   * was asked not to be.
+   */
+  const replicaColourFor = useCallback(
+    (r: AnalysisResult, mk: string, repIndex: number, idx: number) => {
+      const n = (r.replicas || []).length
+      const cond = resolveSeriesStyle(baseSeries(r.condition_id!), style,
+                                      r.colour, (byKey[mk] || []).indexOf(r)).colour
+      return repColour(cond || '#4f8ef7', r.condition_id!, repIndex, idx,
+                       n, idx / Math.max(1, n - 1))
+    },
+    [byKey, baseSeries, style, repColour])
+
+  /** The project's condition order, as the Setup tab lists it. */
+  const setupOrder = useMemo(
+    () => Object.values(activeSession?.conditions || {}).map(c => c.id),
+    [activeSession])
 
   // ─── Overlay traces ─────────────────────────────────────────────────────────
   /*
@@ -451,8 +509,7 @@ export default function CompareTab() {
             // not a straight line across the excursion.
             y: (mk && !shadeMode) ? gate(rep.y, mk) : rep.y,
             type:'scattergl', mode:'lines',
-            line:{ color: repColour(condColour||'#4f8ef7', cid, rep.index, idx,
-                                    allReps.length, idx/Math.max(1,allReps.length-1)),
+            line:{ color: replicaColourFor(r, metricA, rep.index, idx),
                    width: isHi?2.5:rs.lineWidth, dash },
             opacity: highlight&&!isHi ? 0.12 : (isHi?1:(lineMode==='individual'?0.7:0.4)),
             name:`rep ${rep.index}`,
@@ -503,10 +560,10 @@ export default function CompareTab() {
     }
     return { traces, shapes, gate: gateF,
              problems: [...new Set(problems)], coverage, shadeMode }
-    // isExcluded/isHidden/repColour stand in for excluded/hidden/colorMode:
+    // isExcluded/isHidden/replicaColourFor stand in for excluded/hidden/colorMode:
     // each is a useCallback over exactly that state, so listing the callback
     // is both necessary and sufficient.
-  }, [metricA, byKey, isExcluded, isHidden, repColour, highlight, lineMode,
+  }, [metricA, byKey, isExcluded, isHidden, replicaColourFor, highlight, lineMode,
       style, baseSeries, model.gateFilterId, model.filters])
 
   // ─── Correlation scatter ────────────────────────────────────────────────────
@@ -1056,16 +1113,56 @@ export default function CompareTab() {
     for (const r of byKey[metricA] || []) {
       const kept = (r.replicas || []).filter(rep => !isExcluded(metricA, r.condition_id!, rep.index))
       if (!kept.length) continue
-      out.push({
-        name: r.condition_name || r.condition_id!,
-        values: kept.map(rep => rep.y.reduce((a, b) => a + b, 0) / (rep.y.length || 1)),
-      })
+      /*
+       * The SAME window as the bars above, and runs the window empties are
+       * dropped here too.
+       *
+       * This is the invariant in the comment above, taken literally: a test
+       * run over whole trajectories while the figure shows the first
+       * microsecond would be a p-value about a quantity that is not on screen.
+       * A dropped run must also not arrive as NaN — compareGroups would see a
+       * group of n runs of which one is not a number.
+       */
+      const values = kept
+        .map(rep => replicaStats(rep, r.x, avgWindow).mean)
+        .filter(Number.isFinite)
+      if (!values.length) continue
+      out.push({ name: r.condition_name || r.condition_id!, values })
     }
     return out
-  }, [metricA, byKey, isExcluded])
+  }, [metricA, byKey, isExcluded, avgWindow])
 
   const comparison = useMemo(
     () => compareGroups(statGroups, statTest), [statGroups, statTest])
+
+  /*
+   * What the averaging window did, across every run on the chart.
+   *
+   * Pooled over conditions rather than reported per condition: the panel's job
+   * is to say whether the window is quietly throwing data away, and one line
+   * saying "4 runs left out" does that. Which four is answerable from the
+   * Replicas panel, where the runs are listed individually.
+   */
+  const avgRuns = useMemo(() => {
+    const out: { rep: any; x: number[] | undefined }[] = []
+    const metricsHere = barMetrics.length > 0 && barStyle === 'per_condition'
+      ? barMetrics : [metricA]
+    // A hidden run is still a bar's input — hiding only takes its dot away —
+    // but it is not on a violin chart at all, so it is not counted there.
+    const drawnOnly = barStyle === 'violin'
+    for (const mk of metricsHere)
+      for (const r of byKey[mk] || [])
+        for (const rep of r.replicas || [])
+          if (!isExcluded(mk, r.condition_id!, rep.index)
+              && !(drawnOnly && isHidden(mk, r.condition_id!, rep.index)))
+            out.push({ rep, x: r.x })
+    return out
+  }, [metricA, barMetrics, barStyle, byKey, isExcluded, isHidden])
+
+  const avgCoverage = useMemo(
+    () => windowCoverage(avgRuns.map(a => a.rep),
+                         avgRuns[0]?.x, avgWindow),
+    [avgRuns, avgWindow])
 
   // ─── Average bars ───────────────────────────────────────────────────────────
   // Two styles:
@@ -1074,16 +1171,17 @@ export default function CompareTab() {
   //                    individual replica means overlaid as dots + SD error bar
   const bars = useMemo(() => {
     const traces:any[] = []
+    if (barStyle === 'violin') return traces   // drawn by `violins` below
 
     if (barStyle === 'per_replica') {
       for (const r of byKey[metricA]||[]) {
         const kept = (r.replicas||[]).filter(rep=>!isExcluded(metricA,r.condition_id!,rep.index))
         if (!kept.length) continue
-        const avgs = kept.map(rep => rep.y.reduce((a,b)=>a+b,0)/(rep.y.length||1))
-        const sds = kept.map(rep => {
-          const m = rep.y.reduce((a,b)=>a+b,0)/(rep.y.length||1)
-          return Math.sqrt(rep.y.reduce((a,b)=>a+(b-m)**2,0)/(rep.y.length||1))
-        })
+        // One call per run for both numbers, so the error bar cannot end up
+        // describing a different stretch than the bar it sits on.
+        const st = kept.map(rep => replicaStats(rep, r.x, avgWindow))
+        const avgs = st.map(s => s.mean)
+        const sds = st.map(s => s.sd)
         // Shaded from the RESOLVED colour, so an override on the condition
         // carries through to its per-replica bars instead of being ignored.
         const rs = resolveSeriesStyle(baseSeries(r.condition_id!), style,
@@ -1120,11 +1218,19 @@ export default function CompareTab() {
           if (!r) continue
           const kept = (r.replicas||[]).filter(rep=>!isExcluded(mk,cid,rep.index))
           if (!kept.length) continue
-          const repAvgs = kept.map(rep => rep.y.reduce((a,b)=>a+b,0)/(rep.y.length||1))
-          const m = repAvgs.reduce((a,b)=>a+b,0)/repAvgs.length
-          const v = repAvgs.length>1 ? repAvgs.reduce((a,b)=>a+(b-m)**2,0)/(repAvgs.length-1) : 0
-          xs.push(mk); ys.push(m); es.push(Math.sqrt(v))
-          kept.forEach((rep,i)=>{ dX.push(mk); dY.push(repAvgs[i]); dT.push(`${cinfo.name} ${mk} rep${rep.index}: ${repAvgs[i].toFixed(3)}`) })
+          const repAvgs = kept.map(rep => replicaStats(rep, r.x, avgWindow).mean)
+          const live = repAvgs.filter(Number.isFinite)
+          if (!live.length) continue
+          const m = live.reduce((a,b)=>a+b,0)/live.length
+          // Sample SD: these runs are a sample of the runs that could have
+          // been done, so n-1. Within a run it is the whole population of its
+          // frames — see sdOf's note.
+          xs.push(mk); ys.push(m); es.push(sdOf(live, true))
+          kept.forEach((rep,i)=>{
+            if (!Number.isFinite(repAvgs[i])) return
+            dX.push(mk); dY.push(repAvgs[i])
+            dT.push(`${cinfo.name} ${mk} rep${rep.index}: ${repAvgs[i].toFixed(3)}`)
+          })
         }
         const rs = resolveSeriesStyle(baseSeries(cid), style, cinfo.colour,
                                       [...condMap.keys()].indexOf(cid))
@@ -1157,16 +1263,20 @@ export default function CompareTab() {
     for (const r of byKey[metricA]||[]) {
       const kept = (r.replicas||[]).filter(rep=>!isExcluded(metricA,r.condition_id!,rep.index))
       if (!kept.length) continue
-      const repAvgs = kept.map(rep => rep.y.reduce((a,b)=>a+b,0)/(rep.y.length||1))
-      const m = repAvgs.reduce((a,b)=>a+b,0)/repAvgs.length
-      const variance = repAvgs.length>1
-        ? repAvgs.reduce((a,b)=>a+(b-m)**2,0)/(repAvgs.length-1) : 0
+      const repAvgs = kept.map(rep => replicaStats(rep, r.x, avgWindow).mean)
+      const live = repAvgs.filter(Number.isFinite)
+      // A condition the window leaves nothing of gets no bar at all. A bar at
+      // zero would be a measurement, and a reader has no way to tell it from
+      // one.
+      if (!live.length) continue
+      const m = live.reduce((a,b)=>a+b,0)/live.length
       const cname = r.condition_name || r.condition_id!
-      names.push(cname); means.push(m); errs.push(Math.sqrt(variance))
+      names.push(cname); means.push(m); errs.push(sdOf(live, true))
       const resolved = resolveSeriesStyle(baseSeries(r.condition_id!), style,
                                           r.colour || undefined, names.length - 1)
       barStyles.push(resolved)
       kept.forEach((rep,i) => {
+        if (!Number.isFinite(repAvgs[i])) return
         dotX.push(cname); dotY.push(repAvgs[i])
         dotText.push(`${cname} rep${rep.index}: ${repAvgs[i].toFixed(3)}`)
         dotStyles.push(resolved)
@@ -1187,7 +1297,115 @@ export default function CompareTab() {
       text: dotText, hovertemplate:'%{text}<extra></extra>', showlegend:false,
     })
     return traces
-  }, [metricA, byKey, isExcluded, baseSeries, style, barStyle, barMetrics])
+  }, [metricA, byKey, isExcluded, baseSeries, style, barStyle, barMetrics,
+      avgWindow])
+
+  // ─── Violins: each run's distribution ──────────────────────────────────────
+  /*
+   * One violin per RUN, grouped under its condition, conditions left to right
+   * in the order the project lists them.
+   *
+   * Per run rather than one pooled violin per condition: pooling ten runs
+   * hides exactly what this chart is for. A condition whose runs each sit in
+   * one of two states and a condition whose every run flips between them pool
+   * to the same shape. Per run, they look nothing alike.
+   *
+   * WHAT IS DRAWN. The runs the Replicas panel shows: hidden (eye) and
+   * excluded (ban) runs are both left out. The statistics underneath still
+   * follow the usual rule — excluded runs out, hidden ones in — because they
+   * are a test on per-run means, which is the honest unit here: 5000
+   * correlated frames of one run are not 5000 observations.
+   *
+   * WHICH FRAMES. The averaging window above applies here too, by each run's
+   * own time axis, so "the first microsecond" means the same in the violins,
+   * the bars and the statistics. A run the window leaves empty is dropped and
+   * counted in the window panel, never drawn as an empty shape.
+   *
+   * COLOUR. replicaColourFor, the same call as the Overlay lines — including
+   * colours set by hand in the Replicas panel and the colour-by rule.
+   */
+  const violins = useMemo(() => {
+    const out = { traces: [] as any[], tickvals: [] as number[],
+                  ticktext: [] as string[] }
+    if (mode !== 'bars' || barStyle !== 'violin') return out
+
+    const groups: { r: AnalysisResult; runs: { index: number; idx: number;
+                    st: NonNullable<ReturnType<typeof violinStats>> }[] }[] = []
+    for (const r of bySetupOrder(byKey[metricA] || [], x => x.condition_id!, setupOrder)) {
+      const cid = r.condition_id!
+      const runs: (typeof groups)[number]['runs'] = []
+      ;(r.replicas || []).forEach((rep, idx) => {
+        if (isHidden(metricA, cid, rep.index) || isExcluded(metricA, cid, rep.index)) return
+        const st = violinStats(windowedY(rep.y, (rep as any).x || r.x, avgWindow))
+        if (st) runs.push({ index: rep.index, idx, st })
+      })
+      // A condition with nothing left to draw gives up its place on the axis:
+      // hiding all of the mutant to look at WT should leave WT, not WT beside
+      // a labelled gap.
+      if (runs.length) groups.push({ r, runs })
+    }
+
+    const { centres, halfWidth } = violinSlots(groups.map(g => g.runs.length))
+    const inner = style.violinInner === 'box'
+    const ink = style.fontColor || plotTheme().font
+    const unit = unitOfLabel(byKey[metricA]?.[0]?.ylabel)
+    const fmt = (v: number) => Math.abs(v) >= 1000 || (v !== 0 && Math.abs(v) < 0.01)
+      ? v.toExponential(2) : v.toFixed(3)
+
+    groups.forEach((g, gi) => {
+      const cid = g.r.condition_id!
+      const cname = g.r.condition_name || cid
+      out.tickvals.push(gi)
+      out.ticktext.push(cname)
+      g.runs.forEach((run, j) => {
+        const { st } = run
+        const cx = centres[gi][j]
+        const colour = replicaColourFor(g.r, metricA, run.index, run.idx)
+        const k = repKey(metricA, cid, run.index)
+        const isHi = highlight === k
+        const dim = !!highlight && !isHi
+        const summary = `<b>${cname} rep ${run.index}</b>`
+          + `<br>median ${fmt(st.median)} ${unit}`
+          + `<br>IQR ${fmt(st.q1)} – ${fmt(st.q3)}`
+          + `<br>mean ${fmt(st.mean)}`
+          + `<br>range ${fmt(st.min)} – ${fmt(st.max)}`
+          + `<br>${st.n.toLocaleString()} frames`
+        const o = violinOutline(st, cx, halfWidth)
+        out.traces.push({
+          x: o.x, y: o.y, type: 'scatter', mode: 'lines',
+          // A constant run has no spread to draw; it is a flat line at its
+          // value, which is what it is.
+          fill: st.degenerate ? 'none' : 'toself',
+          fillcolor: withAlpha(colour, dim ? 0.12 : 0.55),
+          line: { color: colour, width: isHi ? 2.2 : 1 },
+          opacity: dim ? 0.4 : 1,
+          // Hover on the shape: a filled outline has no meaningful points.
+          hoveron: st.degenerate ? 'points' : 'fills',
+          text: summary, hoverinfo: 'text',
+          name: `rep ${run.index}`,
+          showlegend: style.legendReplicas,
+          legendgroup: cid,
+          legendgrouptitle: { text: cname },
+        })
+        if (inner && !st.degenerate) {
+          out.traces.push({
+            x: [cx, cx], y: [st.q1, st.q3], type: 'scatter', mode: 'lines',
+            line: { color: ink, width: 4 }, opacity: dim ? 0.4 : 0.85,
+            hoverinfo: 'skip', showlegend: false, legendgroup: cid,
+          })
+          out.traces.push({
+            x: [cx], y: [st.median], type: 'scatter', mode: 'markers',
+            marker: { color: '#ffffff', size: 6, line: { color: ink, width: 1 } },
+            opacity: dim ? 0.4 : 1,
+            hovertemplate: `${summary}<extra></extra>`,
+            showlegend: false, legendgroup: cid,
+          })
+        }
+      })
+    })
+    return out
+  }, [mode, barStyle, metricA, byKey, setupOrder, isHidden, isExcluded,
+      avgWindow, replicaColourFor, highlight, style])
 
   // ─── Filtered analysis ──────────────────────────────────────────────────────
   // Filter frames by a threshold on filterMetric, then report either:
@@ -1524,10 +1742,15 @@ export default function CompareTab() {
       // Includes the panel count and layout: Plotly reuses axis state across
       // re-renders with the same uirevision, so adding a panel would otherwise
       // leave the previous geometry behind.
+      // The bar style too: bars put conditions on a CATEGORY axis and violins
+      // on a numeric one, and an axis state carried from one to the other
+      // leaves the violins positioned against the wrong scale.
       uirevision: `${mode}-${metricA}-${metricB}-${together.panels.length}`
-                 + `-${togetherLayout}-${together.axisToken}`,
+                 + `-${togetherLayout}-${together.axisToken}-${barStyle}`,
     })
-  const cfg = styledConfig(style)
+  // Memoised: the plot wrapper adds its export button to this config, and a
+  // fresh object every render would read to Plotly as a changed config.
+  const cfg = useMemo(() => styledConfig(style), [style])
 
   /**
    * Click a point on a replica trace and open THAT frame in the 3D view.
@@ -1581,7 +1804,7 @@ export default function CompareTab() {
     correlation: corr.traces,
     crosscorr: xcorr.traces,
     filtered: multi.active ? multi.traces : filtered.traces,
-    bars,
+    bars: barStyle === 'violin' ? violins.traces : bars,
   }
   const xLabelByMode: Record<Mode, string> = {
     overlay: byKey[metricA]?.[0]?.xlabel || '',
@@ -1601,8 +1824,14 @@ export default function CompareTab() {
     filtered: multi.active ? multi.ylabel
       : filterOutput === 'fraction'
         ? 'fraction of frames passing' : `mean ${targetMetric} (filtered)`,
-    bars: `mean ${metricLabel(metricA)}`,
+    // A violin's axis is the measurement itself, frame by frame — not a mean.
+    bars: barStyle === 'violin'
+      ? (byKey[metricA]?.[0]?.ylabel || metricLabel(metricA))
+      : `mean ${metricLabel(metricA)}`,
   }
+
+  /** Modes that draw one shape per replica, coloured per replica. */
+  const perReplicaShapes = mode === 'overlay' || (mode === 'bars' && barStyle === 'violin')
 
   const dataForMode = tracesByMode[mode]
   const defX = xLabelByMode[mode]
@@ -1650,6 +1879,29 @@ export default function CompareTab() {
   // For single-metric bar+dot, overlay so dots sit on the bar; for multi-metric
   // grouped comparison, group the bars.
   if (mode==='bars') lay.barmode = (barMetrics.length > 1) ? 'group' : 'overlay'
+  /*
+   * Violins are scatter outlines at computed positions, so two things in the
+   * shared layout must not touch them. `scattermode: 'group'` treats scatter
+   * like bars and stretches the value axis down to zero — checked by
+   * rendering both — which squeezes a distance living between 0.3 and 0.9 nm
+   * into the top half of the plot. And the x axis is numeric, so it needs the
+   * condition names put back as tick labels, with no minor ticks between
+   * conditions.
+   */
+  if (mode==='bars' && barStyle==='violin') {
+    lay.scattermode = 'overlay'
+    lay.xaxis = {
+      ...(lay.xaxis || {}),
+      tickmode: 'array', tickvals: violins.tickvals, ticktext: violins.ticktext,
+      // Always ours. The X range in Plot Settings is shared by every mode, and
+      // one typed as 0–1000 ns for the Overlay means nothing on an axis of
+      // condition slots — it would pile every violin against the left edge.
+      // The Y range does apply: that axis is the measurement in both.
+      range: [-0.6, Math.max(1, violins.tickvals.length) - 0.4],
+      zeroline: false,
+      minor: { ...(lay.xaxis?.minor || {}), showgrid: false, ticks: '' },
+    }
+  }
   /*
    * Repeat detail builds its own axes — one y-axis per panel, all sharing x.
    *
@@ -1862,9 +2114,22 @@ export default function CompareTab() {
                     <option value="individual">individual repeats</option>
                   </select>
                 </div>
+              </>
+            )}
+            {/*
+              Shared by the Overlay and the violins, because both draw one shape
+              per replica and the violins take their colours from the Overlay.
+              It is the same setting in both places — changing it here changes
+              the Overlay too — which is what "taken over" has to mean if the
+              two are to stay matched.
+            */}
+            {(mode==='overlay' || (mode==='bars' && barStyle==='violin')) && (
+              <>
                 <div>
                   <label style={{ display:'block', fontSize:10, color:'var(--text-muted)', marginBottom:3, textTransform:'uppercase' }}>Colour by</label>
-                  <select value={colorMode} onChange={e=>setColorMode(e.target.value as ColorMode)} style={{ fontSize:12 }}>
+                  <select value={colorMode}
+                          onChange={e=>setStyle({ ...style, colorMode: e.target.value as ColorMode })}
+                          style={{ fontSize:12 }}>
                     <option value="condition">condition (shaded)</option>
                     <option value="repeat">repeat (palette)</option>
                     <option value="time">time gradient</option>
@@ -1889,6 +2154,10 @@ export default function CompareTab() {
                     name each repeat
                   </label>
                 </div>
+              </>
+            )}
+            {mode==='overlay' && (
+              <>
                 {model.filters.length > 0 && (
                   <div>
                     <label style={{ display:'block', fontSize:10, color:'var(--text-muted)', marginBottom:3, textTransform:'uppercase' }}>
@@ -1919,14 +2188,51 @@ export default function CompareTab() {
             )}
             {mode==='bars' && (
               <div>
-                <label style={{ display:'block', fontSize:10, color:'var(--text-muted)', marginBottom:3, textTransform:'uppercase' }}>Bar style</label>
-                <select value={barStyle} onChange={e=>setBarStyle(e.target.value as any)} style={{ fontSize:12 }}>
+                <label style={{ display:'block', fontSize:10, color:'var(--text-muted)', marginBottom:3, textTransform:'uppercase' }}>Show</label>
+                <select value={barStyle} onChange={e=>setBarStyle(e.target.value as any)} style={{ fontSize:12 }}
+                        title={'Violins show how each run\'s frames are distributed — '
+                             + 'whether it sits in one state or moves between several — '
+                             + 'which a mean cannot. One violin per replica, conditions '
+                             + 'in the order of the Setup tab.'}>
                   <option value="per_condition">condition mean + replica dots</option>
                   <option value="per_replica">one bar per replica</option>
+                  <option value="violin">violin per replica (distribution)</option>
+                </select>
+              </div>
+            )}
+            {mode==='bars' && barStyle==='violin' && (
+              <div>
+                <label style={{ display:'block', fontSize:10, color:'var(--text-muted)', marginBottom:3, textTransform:'uppercase' }}>Inside</label>
+                <select value={style.violinInner}
+                        onChange={e=>setStyle({ ...style, violinInner: e.target.value as any })}
+                        style={{ fontSize:12 }}
+                        title={'Box: the bar spans the 25th to 75th percentile and '
+                             + 'the white dot is the median, all over every frame '
+                             + 'in the window.'}>
+                  <option value="box">quartile box + median</option>
+                  <option value="none">nothing</option>
                 </select>
               </div>
             )}
           </div>
+
+          {/*
+            Above the metric picker and above the chart, because it changes
+            what every bar MEANS rather than which bars are shown. A reader who
+            has not seen this control cannot tell a restricted average from a
+            full one.
+          */}
+          {mode==='bars' && (
+            <AvgWindowControls
+              window={avgWindow}
+              onChange={setAvgWindow}
+              replicas={avgRuns.map(a => a.rep)}
+              fallbackX={avgRuns[0]?.x}
+              coverage={avgCoverage}
+              unit={unitOfLabel(byKey[metricA]?.[0]?.xlabel) || 'ns'}
+              purpose={barStyle === 'violin' ? 'distribution' : 'average'}
+            />
+          )}
 
           {/* Multi-metric picker for comparing several analyses as grouped bars */}
           {mode==='bars' && barStyle==='per_condition' && keys.length > 1 && (
@@ -2098,7 +2404,11 @@ export default function CompareTab() {
             <div style={{ display:'flex', gap:12, alignItems:'flex-start' }}>
               <div style={{ flex:1, minWidth:0 }}>
                 <Plot key={theme} data={dataForMode} layout={lay} config={cfg} useResizeHandler style={{ width:'100%' }}
-                      onClick={openFrame} />
+                      onClick={openFrame}
+                      // Plot Studio's export settings are part of the figure
+                      // style, so a preset carries the size and text size.
+                      exportSettings={figureExportOf(style)}
+                      onExportSettings={fe => setStyle(s => ({ ...s, ...styleExportFields(fe) }))} />
               </div>
               {mode==='together' && together.axisRows.length > 1 && (
                 <RepeatAxisPanel
@@ -2233,10 +2543,13 @@ export default function CompareTab() {
         <div style={{ fontSize:10, color:'var(--text-muted)', marginBottom:12, lineHeight:1.5 }}>
           Click to highlight. Eye hides. Ban excludes from mean/SD (recomputes live).
           The eye and ban beside a condition name do all of its repeats at once.
-          {mode==='overlay' && <> The swatch sets that replica's line colour, overriding
-          the <strong>colour by</strong> rule.</>}
+          {perReplicaShapes && <> The swatch sets that replica's colour, overriding
+          the <strong>colour by</strong> rule{mode==='bars' && <> — the same colour
+          as its Overlay line</>}.</>}
+          {mode==='bars' && barStyle==='violin' && <> Hidden and excluded runs get
+          no violin; hidden ones still count in the statistics.</>}
         </div>
-        {mode==='overlay' && Object.keys(repeatColours).length > 0 && (
+        {perReplicaShapes && Object.keys(repeatColours).length > 0 && (
           <div style={{ fontSize:10, color:'var(--text-muted)', marginBottom:12,
                         display:'flex', alignItems:'center', gap:6 }}>
             {Object.keys(repeatColours).length} colour
@@ -2322,25 +2635,17 @@ export default function CompareTab() {
                    */
                   const ck = repeatColourKey(r.condition_id!, rep.index)
                   const over = repeatColours[ck]
-                  const nReps = (r.replicas||[]).length
-                  const eff = replicaLineColour({
-                    override: over,
-                    conditionColour: resolveSeriesStyle(
-                      baseSeries(r.condition_id!), style, r.colour,
-                      (byKey[t]||[]).indexOf(r)).colour,
-                    mode: colorMode, repIndex: rep.index, repOrder: ri,
-                    total: nReps, tFrac: ri/Math.max(1, nReps-1),
-                  })
+                  const eff = replicaColourFor(r, t, rep.index, ri)
                   return (
                     <div key={k} style={{ display:'flex', alignItems:'center', gap:4, padding:'2px 4px', borderRadius:4,
                       background: hi?'var(--bg-hover)':'transparent', opacity: ex?0.4:1 }}>
                       {/*
-                        Only in Overlay, which is the mode that draws one line
-                        per replica. Bars and the scatters colour by CONDITION,
-                        so a per-replica swatch there would be an affordance
-                        that silently does nothing.
+                        Only where one shape is drawn per replica: the Overlay
+                        lines and the violins. Bars and the scatters colour by
+                        CONDITION, so a per-replica swatch there would be an
+                        affordance that silently does nothing.
                       */}
-                      {mode==='overlay' && (
+                      {perReplicaShapes && (
                       <input type="color" value={toHexColour(eff)}
                         onChange={e=>setRepeatColour(ck, e.target.value)}
                         title={over ? `rep ${rep.index}: colour set by hand — use ✕ to go back to "${colorMode}"`
@@ -2351,7 +2656,7 @@ export default function CompareTab() {
                       )}
                       <span onClick={()=>setHighlight(hi?null:k)} style={{ flex:1, fontSize:11, cursor:'pointer',
                         color: hi?'var(--accent-bright)':'var(--text-secondary)', textDecoration: ex?'line-through':'none' }}>rep {rep.index}</span>
-                      {mode==='overlay' && over && (
+                      {perReplicaShapes && over && (
                         <button onClick={()=>setRepeatColour(ck,'')} title="Back to the colour-by rule"
                           style={{ padding:'0 2px', background:'transparent', color:'var(--text-muted)',
                                    border:'none', cursor:'pointer', fontSize:11, lineHeight:1 }}>✕</button>
